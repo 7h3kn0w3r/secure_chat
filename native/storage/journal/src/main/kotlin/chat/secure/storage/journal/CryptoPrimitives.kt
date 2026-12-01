@@ -1,0 +1,100 @@
+package chat.secure.storage.journal
+
+import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.Mac
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * Composition helpers over STANDARD JCA primitives only. No custom
+ * cryptography here — HKDF-SHA256 (RFC 5869), AES-256-GCM, SHA-256,
+ * SecureRandom. See docs/security/cryptography.md.
+ */
+object CryptoPrimitives {
+
+    private val secureRandom = SecureRandom()
+
+    fun randomBytes(n: Int): ByteArray = ByteArray(n).also { secureRandom.nextBytes(it) }
+
+    fun sha256(data: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(data)
+
+    /** RFC 5869 HKDF with HMAC-SHA256. */
+    fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray {
+        require(length in 1..255 * 32) { "invalid hkdf length $length" }
+        val mac = Mac.getInstance("HmacSHA256")
+        val actualSalt = if (salt.isEmpty()) ByteArray(32) else salt
+        mac.init(SecretKeySpec(actualSalt, "HmacSHA256"))
+        val prk = mac.doFinal(ikm)
+
+        mac.init(SecretKeySpec(prk, "HmacSHA256"))
+        val out = ByteArrayOutputStream()
+        var t = ByteArray(0)
+        var counter = 1
+        while (out.size() < length) {
+            mac.reset()
+            mac.update(t)
+            mac.update(info)
+            mac.update(counter.toByte())
+            t = mac.doFinal()
+            out.write(t)
+            counter++
+        }
+        return out.toByteArray().copyOf(length)
+    }
+
+    /** AES-256-GCM seal; returns ciphertext || tag (16 bytes). */
+    fun aesGcmSeal(key: ByteArray, nonce: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray {
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, aesKey(key), GCMParameterSpec(128, nonce))
+        c.updateAAD(aad)
+        return c.doFinal(plaintext)
+    }
+
+    /** AES-256-GCM open; input is ciphertext || tag. Throws AEADBadTagException on any mismatch. */
+    fun aesGcmOpen(key: ByteArray, nonce: ByteArray, sealed: ByteArray, aad: ByteArray): ByteArray {
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, aesKey(key), GCMParameterSpec(128, nonce))
+        c.updateAAD(aad)
+        return c.doFinal(sealed)
+    }
+
+    fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean =
+        MessageDigest.isEqual(a, b)
+
+    /**
+     * Best-effort in-memory wipe. JVM GC makes strong guarantees impossible;
+     * we never hold key material in immutable Strings and we wipe every
+     * reference we control. Honest limitation, documented in ADR-004.
+     */
+    fun zeroize(arr: ByteArray?) {
+        if (arr != null) arr.fill(0)
+    }
+
+    private fun aesKey(key: ByteArray): SecretKey {
+        require(key.size == 32) { "AES-256 key must be 32 bytes" }
+        return SecretKeySpec(key, "AES")
+    }
+}
+
+/** Big-endian encoders used by the wire formats. */
+object Be {
+    fun u16(v: Int): ByteArray = byteArrayOf((v ushr 8).toByte(), v.toByte())
+    fun u32(v: Int): ByteArray =
+        byteArrayOf((v ushr 24).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte())
+    fun u64(v: Long): ByteArray = ByteArray(8).also {
+        for (i in 0 until 8) it[7 - i] = (v ushr (8 * i)).toByte()
+    }
+
+    fun readU16(b: ByteArray, off: Int): Int =
+        ((b[off].toInt() and 0xFF) shl 8) or (b[off + 1].toInt() and 0xFF)
+
+    fun readU64(b: ByteArray, off: Int): Long {
+        var v = 0L
+        for (i in 0 until 8) v = (v shl 8) or (b[off + i].toLong() and 0xFF)
+        return v
+    }
+}

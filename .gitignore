@@ -1,0 +1,48 @@
+# Build outputs & caches
+build/
+apps/mobile/build/
+apps/mobile/.dart_tool/
+apps/mobile/android/.gradle/
+apps/mobile/android/app/build/
+native/storage/journal/.gradle/
+native/storage/journal/build/
+.gradle/
+**/build/
+
+# Binaries, packages & debug dumps
+*.apk
+*.aab
+*.exe
+*.symbols
+*.zip
+*.hprof
+release/
+
+# Local IDE & SDK files
+local.properties
+.idea/
+*.iml
+.vscode/
+
+# Signing secrets (NEVER commit private keys or keystore passwords)
+*.keystore
+*.jks
+key.properties
+apps/mobile/android/key.properties
+
+# Legacy pre-renewal Tor/FCT-1 archives & old planning docs (excluded for clean app repo)
+evidence/
+apps/mobile/fct1/
+docs/development/
+docs/testing/
+docs/architecture/
+docs/security/
+docs/future-work.md
+docs/FINAL-EXPLANATION.md
+FINAL-REPORT.md
+
+# Python / OS artifacts
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

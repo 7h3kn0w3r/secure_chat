@@ -1,0 +1,605 @@
+package chat.secure.messenger
+
+import chat.secure.storage.journal.AeadJournal
+import chat.secure.storage.journal.CryptoPrimitives
+import chat.secure.storage.journal.RecordType
+import chat.secure.storage.journal.VaultHeader
+import org.bouncycastle.crypto.generators.Argon2BytesGenerator
+import org.bouncycastle.crypto.params.Argon2Parameters
+import java.io.File
+import java.io.RandomAccessFile
+import javax.crypto.AEADBadTagException
+
+/**
+ * DualVaultEngine — Production core for the 3-Password Hidden Vault (ADR-004):
+ *
+ * - Password 1 (Slot 0): Primary / Real Vault (Layer A -> journal_0.bin + Identity A).
+ * - Password 2 (Slot 1): Normal Fake Vault (Layer B -> journal_1.bin + Identity B).
+ *                        Opens Layer B normally without erasing Layer A.
+ * - Password 3 (Slot 2): Critical / Panic Password (Layer B -> journal_1.bin + Identity B).
+ *                        Opens the SAME Layer B cleanly while IMMEDIATELY & PERMANENTLY
+ *                        crypto-shredding Layer A (Slot 0 + wrapped bundle + journal_0.bin).
+ *
+ * All three slots reside inside the fixed 1 MiB CSPRNG-filled vault.bin container;
+ * unprovisioned slots are indistinguishable from random padding.
+ */
+class DualVaultEngine(
+    private val filesDir: File,
+    private val policyStore: PolicyStore,
+    private val argonMemoryKib: Int = VaultHeader.ARGON2_MEMORY_KIB,
+    private val argonIterations: Int = VaultHeader.ARGON2_ITERATIONS
+) {
+    interface PolicyStore {
+        fun getBoolean(key: String, default: Boolean): Boolean
+        fun putBoolean(key: String, value: Boolean)
+        fun getInt(key: String, default: Int): Int
+        fun putInt(key: String, value: Int)
+    }
+
+    companion object {
+        const val CONTAINER_SIZE = 1024L * 1024L // 1 MiB
+        const val DUMMY_JOURNAL_SIZE = 128L * 1024L // 128 KiB
+        const val WRAP_BASE_OFFSET = 512L
+        const val WRAP_STRIDE = 512L
+        const val CRITICAL_SLOT_OFFSET = 1536L
+        const val KEY_BYTES = 32
+        const val SEED_BYTES = 32
+        const val BUNDLE_PLAIN_SIZE = KEY_BYTES + SEED_BYTES // 64 bytes
+        const val BUNDLE_BLOB_SIZE = 12 + BUNDLE_PLAIN_SIZE + 16 // 92 bytes
+        const val CRITICAL_BLOB_SIZE = 16 + BUNDLE_BLOB_SIZE // 108 bytes: salt(16) + nonce(12) + sealed(80)
+        private val CRITICAL_AAD = "SCV1-CRITICAL-SLOT2".toByteArray(Charsets.UTF_8)
+
+        private const val KEY_WIPE_ON_WRONG = "wipe_on_wrong_enabled"
+        private const val KEY_WIPE_THRESHOLD = "wipe_wrong_threshold"
+        private const val KEY_FAILED_ATTEMPTS = "failed_unlock_attempts"
+    }
+
+    data class WipePolicy(
+        val wipeOnWrongEnabled: Boolean,
+        val wipeWrongThreshold: Int
+    )
+
+    sealed class UnlockOutcome {
+        data class Unlocked(val slotIndex: Int) : UnlockOutcome()
+        data class Failed(val message: String) : UnlockOutcome()
+    }
+
+    val vaultFile: File get() = File(filesDir, "vault.bin")
+    fun journalFile(slot: Int): File = File(filesDir, "journal_${slot}.bin")
+
+    private val lock = Any()
+    var activeJournal: AeadJournal? = null
+        private set
+    var activeLayer: Int = -1
+        private set
+    var signalAdapter: SignalProtocolAdapter? = null
+        private set
+
+    fun isInitialized(): Boolean =
+        vaultFile.exists() && vaultFile.length() >= VaultHeader.VAULT_HEADER_SIZE
+
+    fun getWipePolicy(): WipePolicy = WipePolicy(
+        wipeOnWrongEnabled = policyStore.getBoolean(KEY_WIPE_ON_WRONG, false),
+        wipeWrongThreshold = policyStore.getInt(KEY_WIPE_THRESHOLD, 1).coerceIn(1, 10)
+    )
+
+    fun saveWipePolicy(
+        wipeOnWrongEnabled: Boolean,
+        wipeWrongThreshold: Int
+    ) {
+        policyStore.putBoolean(KEY_WIPE_ON_WRONG, wipeOnWrongEnabled)
+        policyStore.putInt(KEY_WIPE_THRESHOLD, wipeWrongThreshold.coerceIn(1, 10))
+        policyStore.putInt(KEY_FAILED_ATTEMPTS, 0)
+    }
+
+    /**
+     * Initialize 1 MiB vault container with up to 3 distinct passwords:
+     * - [primaryPassphrase]  (Layer A — Real)
+     * - [secondaryPassphrase] (Layer B — Normal Fake, does not wipe Layer A)
+     * - [criticalPassphrase]  (Layer B — Critical Panic, opens Layer B AND permanently shreds Layer A)
+     */
+    fun setupVault(
+        primaryPassphrase: String,
+        secondaryPassphrase: String,
+        criticalPassphrase: String = "",
+        wipeOnWrongEnabled: Boolean = false,
+        wipeWrongThreshold: Int = 1,
+        initialDecoyMessages: List<String> = emptyList()
+    ): UnlockOutcome {
+        if (primaryPassphrase.isEmpty()) {
+            return UnlockOutcome.Failed("Primary password cannot be empty")
+        }
+        if (secondaryPassphrase.isNotEmpty() && secondaryPassphrase == primaryPassphrase) {
+            return UnlockOutcome.Failed("Layer B password must differ from Primary password")
+        }
+        if (criticalPassphrase.isNotEmpty()) {
+            if (secondaryPassphrase.isEmpty()) {
+                return UnlockOutcome.Failed("Enable Layer B password to use a Critical Wipe password")
+            }
+            if (criticalPassphrase == primaryPassphrase || criticalPassphrase == secondaryPassphrase) {
+                return UnlockOutcome.Failed("Critical password must be different from both Password A and Password B")
+            }
+        }
+
+        synchronized(lock) {
+            closeActiveLocked()
+            if (!filesDir.exists()) filesDir.mkdirs()
+
+            // 1. Create 1 MiB CSPRNG-filled container (all slots start indistinguishable)
+            VaultHeader.createContainer(vaultFile, CONTAINER_SIZE)
+
+            // 2. Pre-fill BOTH journal files with CSPRNG entropy
+            for (slot in 0 until VaultHeader.SLOT_COUNT) {
+                fillWithCsprng(journalFile(slot), DUMMY_JOURNAL_SIZE)
+            }
+
+            // 3. Provision Slot 0 (Primary / Layer A) + keep open
+            val b0 = provisionSlotWithJournalLocked(0, primaryPassphrase.toCharArray(), keepOpen = true)
+            CryptoPrimitives.zeroize(b0)
+
+            // 4. Provision Slot 1 (Normal Fake / Layer B) and optional Slot 2 (Critical Panic -> Layer B)
+            if (secondaryPassphrase.isNotEmpty()) {
+                val b1 = provisionSlotWithJournalLocked(
+                    1,
+                    secondaryPassphrase.toCharArray(),
+                    keepOpen = false,
+                    seedMessages = initialDecoyMessages
+                )
+                try {
+                    if (criticalPassphrase.isNotEmpty()) {
+                        writeCriticalSlotLocked(criticalPassphrase.toCharArray(), b1)
+                    }
+                } finally {
+                    CryptoPrimitives.zeroize(b1)
+                }
+            }
+
+            saveWipePolicy(wipeOnWrongEnabled, wipeWrongThreshold)
+        }
+        return UnlockOutcome.Unlocked(0)
+    }
+
+    /**
+     * Attempt unlock against:
+     * 1. Slot 0 (Primary A) -> opens Layer A.
+     * 2. Slot 1 (Normal Fake B) -> opens Layer B without wiping Layer A.
+     * 3. Slot 2 (Critical Panic) -> permanently shreds Layer A (Slot 0 + journal_0.bin) and opens Layer B.
+     * 4. None matched -> indistinguishable failure.
+     */
+    fun unlockVault(passphrase: String): UnlockOutcome {
+        if (!vaultFile.exists()) {
+            return UnlockOutcome.Failed("Invalid passphrase")
+        }
+
+        val unlockResult = VaultHeader.tryUnlock(
+            vaultFile,
+            passphrase.toCharArray(),
+            argonMemoryKib,
+            argonIterations
+        )
+
+        when (unlockResult) {
+            is VaultHeader.UnlockResult.Dataset -> {
+                val slot = unlockResult.slotIndex
+                val slotMk = unlockResult.masterKey
+                var bundle: ByteArray? = null
+                try {
+                    bundle = readAndUnwrapBundle(slot, slotMk)
+                    openJournalFromBundle(slot, bundle)
+                    if (slot == 0) {
+                        policyStore.putInt(KEY_FAILED_ATTEMPTS, 0)
+                    }
+                    return UnlockOutcome.Unlocked(slot)
+                } catch (_: Exception) {
+                    return UnlockOutcome.Failed("Invalid passphrase")
+                } finally {
+                    CryptoPrimitives.zeroize(slotMk)
+                    CryptoPrimitives.zeroize(bundle)
+                }
+            }
+
+            VaultHeader.UnlockResult.NoMatch -> {
+                // Check Critical Panic Slot 2 (opens Layer B AND permanently shreds Layer A!)
+                val criticalBundle = tryUnlockCriticalSlot(passphrase.toCharArray())
+                if (criticalBundle != null) {
+                    try {
+                        synchronized(lock) {
+                            closeActiveLocked()
+                            // Permanently wipe Layer A (Slot 0 + key wrap + journal_0.bin) FIRST
+                            shredSlotOnlyLocked(0)
+                            // Open Layer B cleanly with fake data intact
+                            openJournalFromBundleLocked(1, criticalBundle)
+                            policyStore.putInt(KEY_FAILED_ATTEMPTS, 0)
+                        }
+                        return UnlockOutcome.Unlocked(1)
+                    } catch (_: Exception) {
+                        return UnlockOutcome.Failed("Invalid passphrase")
+                    } finally {
+                        CryptoPrimitives.zeroize(criticalBundle)
+                    }
+                }
+
+                // Wrong password (not A, not B, not Critical C)
+                handleWrongPasswordAttempt()
+                return UnlockOutcome.Failed("Invalid passphrase")
+            }
+        }
+    }
+
+    /**
+     * Authorize with Primary Password A to set/rotate Layer B Normal Password
+     * and/or Critical Panic Password. Keeps Layer B's existing journal if rotating
+     * passwords or provisions fresh if Layer B wasn't provisioned yet.
+     */
+    fun updateSecondaryPasswords(
+        primaryPassphrase: String,
+        newSecondaryPassphrase: String,
+        newCriticalPassphrase: String
+    ): UnlockOutcome {
+        if (!vaultFile.exists()) return UnlockOutcome.Failed("Vault not initialized")
+        if (newSecondaryPassphrase.isEmpty()) {
+            return UnlockOutcome.Failed("Layer B password cannot be empty")
+        }
+        if (newSecondaryPassphrase == primaryPassphrase) {
+            return UnlockOutcome.Failed("Layer B password must differ from Primary password")
+        }
+        if (newCriticalPassphrase.isNotEmpty() &&
+            (newCriticalPassphrase == primaryPassphrase || newCriticalPassphrase == newSecondaryPassphrase)
+        ) {
+            return UnlockOutcome.Failed("Critical password must differ from both Password A and Password B")
+        }
+
+        val verify = VaultHeader.tryUnlock(
+            vaultFile,
+            primaryPassphrase.toCharArray(),
+            argonMemoryKib,
+            argonIterations
+        )
+        val verifiedPrimary = (verify as? VaultHeader.UnlockResult.Dataset)?.also {
+            CryptoPrimitives.zeroize(it.masterKey)
+        }?.slotIndex == 0
+
+        if (!verifiedPrimary) {
+            return UnlockOutcome.Failed("Primary password verification failed")
+        }
+
+        synchronized(lock) {
+            if (activeLayer == 1) closeActiveLocked()
+            val b1 = provisionSlotWithJournalLocked(1, newSecondaryPassphrase.toCharArray(), keepOpen = false)
+            try {
+                if (newCriticalPassphrase.isNotEmpty()) {
+                    writeCriticalSlotLocked(newCriticalPassphrase.toCharArray(), b1)
+                } else {
+                    overwriteRandomVaultRegion(CRITICAL_SLOT_OFFSET, CRITICAL_BLOB_SIZE)
+                }
+            } finally {
+                CryptoPrimitives.zeroize(b1)
+            }
+        }
+        return UnlockOutcome.Unlocked(1)
+    }
+
+    fun updateWipePolicyAuthorized(
+        primaryPassphrase: String,
+        wipeOnWrongEnabled: Boolean,
+        wipeWrongThreshold: Int
+    ): Boolean {
+        if (!vaultFile.exists()) return false
+        val verify = VaultHeader.tryUnlock(
+            vaultFile,
+            primaryPassphrase.toCharArray(),
+            argonMemoryKib,
+            argonIterations
+        )
+        val verifiedPrimary = (verify as? VaultHeader.UnlockResult.Dataset)?.also {
+            CryptoPrimitives.zeroize(it.masterKey)
+        }?.slotIndex == 0
+        if (!verifiedPrimary) return false
+
+        saveWipePolicy(wipeOnWrongEnabled, wipeWrongThreshold)
+        return true
+    }
+
+    fun lockVault() {
+        synchronized(lock) { closeActiveLocked() }
+    }
+
+    fun shredLayer(layer: Int) {
+        if (layer !in 0 until VaultHeader.SLOT_COUNT) return
+        synchronized(lock) {
+            shredSlotOnlyLocked(layer)
+            if (layer == 1) {
+                overwriteRandomVaultRegion(CRITICAL_SLOT_OFFSET, CRITICAL_BLOB_SIZE)
+            }
+        }
+    }
+
+    fun resetAllVaults() {
+        synchronized(lock) {
+            closeActiveLocked()
+            for (slot in 0 until VaultHeader.SLOT_COUNT) {
+                val jf = journalFile(slot)
+                if (jf.exists()) {
+                    runCatching { fillWithCsprng(jf, maxOf(jf.length(), DUMMY_JOURNAL_SIZE)) }
+                    jf.delete()
+                }
+            }
+            if (vaultFile.exists()) {
+                runCatching { overwriteRandomVaultRegion(0L, VaultHeader.VAULT_HEADER_SIZE) }
+                vaultFile.delete()
+            }
+            policyStore.putInt(KEY_FAILED_ATTEMPTS, 0)
+        }
+    }
+
+    fun appendRecord(type: RecordType, payload: ByteArray): Long {
+        synchronized(lock) {
+            val j = activeJournal ?: throw IllegalStateException("Vault is locked")
+            return j.append(type, payload)
+        }
+    }
+
+    fun readAllRecords(): List<ByteArray> {
+        synchronized(lock) {
+            val j = activeJournal ?: return emptyList()
+            return j.readAll().map { it.payload }
+        }
+    }
+
+    fun activeIdentityFingerprint(): String? = synchronized(lock) {
+        signalAdapter?.getPublicIdentityFingerprint()
+    }
+
+    fun activeAdapter(): SignalProtocolAdapter? = synchronized(lock) { signalAdapter }
+
+    // ── Internal helpers ─────────────────────────────────────────────────────
+
+    private fun openJournalFromBundle(slot: Int, bundle: ByteArray) {
+        synchronized(lock) {
+            closeActiveLocked()
+            openJournalFromBundleLocked(slot, bundle)
+        }
+    }
+
+    private fun openJournalFromBundleLocked(slot: Int, bundle: ByteArray) {
+        val jmk = bundle.copyOfRange(0, KEY_BYTES)
+        val seed = bundle.copyOfRange(KEY_BYTES, BUNDLE_PLAIN_SIZE)
+        try {
+            val j = AeadJournal.openExisting(journalFile(slot), jmk)
+            activeJournal = j
+            activeLayer = slot
+            signalAdapter = SignalProtocolAdapter(seed)
+        } finally {
+            CryptoPrimitives.zeroize(jmk)
+            CryptoPrimitives.zeroize(seed)
+        }
+    }
+
+    private fun writeCriticalSlotLocked(criticalPassphrase: CharArray, layerBBundle: ByteArray) {
+        require(layerBBundle.size == BUNDLE_PLAIN_SIZE)
+        val salt = CryptoPrimitives.randomBytes(16)
+        val nonce = CryptoPrimitives.randomBytes(12)
+        val kek = argon2id(criticalPassphrase, salt)
+        try {
+            val sealed = CryptoPrimitives.aesGcmSeal(kek, nonce, layerBBundle, CRITICAL_AAD)
+            val blob = ByteArray(CRITICAL_BLOB_SIZE)
+            salt.copyInto(blob, 0)
+            nonce.copyInto(blob, 16)
+            sealed.copyInto(blob, 28)
+            RandomAccessFile(vaultFile, "rw").use { raf ->
+                raf.seek(CRITICAL_SLOT_OFFSET)
+                raf.write(blob)
+                raf.fd.sync()
+            }
+        } finally {
+            CryptoPrimitives.zeroize(kek)
+        }
+    }
+
+    private fun tryUnlockCriticalSlot(passphrase: CharArray): ByteArray? {
+        if (vaultFile.length() < CRITICAL_SLOT_OFFSET + CRITICAL_BLOB_SIZE) return null
+        val blob = ByteArray(CRITICAL_BLOB_SIZE)
+        RandomAccessFile(vaultFile, "r").use { raf ->
+            raf.seek(CRITICAL_SLOT_OFFSET)
+            raf.readFully(blob)
+        }
+        val salt = blob.copyOfRange(0, 16)
+        val nonce = blob.copyOfRange(16, 28)
+        val sealed = blob.copyOfRange(28, CRITICAL_BLOB_SIZE)
+        val kek = argon2id(passphrase, salt)
+        return try {
+            CryptoPrimitives.aesGcmOpen(kek, nonce, sealed, CRITICAL_AAD)
+        } catch (_: AEADBadTagException) {
+            null
+        } catch (_: Exception) {
+            null
+        } finally {
+            CryptoPrimitives.zeroize(kek)
+        }
+    }
+
+    private fun argon2id(passphrase: CharArray, salt: ByteArray): ByteArray {
+        val params = Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
+            .withVersion(Argon2Parameters.ARGON2_VERSION_13)
+            .withIterations(argonIterations)
+            .withMemoryAsKB(argonMemoryKib)
+            .withParallelism(VaultHeader.ARGON2_PARALLELISM)
+            .withSalt(salt)
+            .build()
+        val generator = Argon2BytesGenerator()
+        generator.init(params)
+        val out = ByteArray(32)
+        generator.generateBytes(passphrase, out)
+        return out
+    }
+
+    private fun handleWrongPasswordAttempt() {
+        val policy = getWipePolicy()
+        if (!policy.wipeOnWrongEnabled) return
+
+        synchronized(lock) {
+            val attempts = policyStore.getInt(KEY_FAILED_ATTEMPTS, 0) + 1
+            if (attempts >= policy.wipeWrongThreshold) {
+                shredSlotOnlyLocked(0)
+                policyStore.putInt(KEY_FAILED_ATTEMPTS, 0)
+            } else {
+                policyStore.putInt(KEY_FAILED_ATTEMPTS, attempts)
+            }
+        }
+    }
+
+    private fun shredSlotOnlyLocked(slot: Int) {
+        if (slot == activeLayer) {
+            activeJournal?.let { j -> runCatching { j.cryptoShred() } }
+            activeJournal = null
+            activeLayer = -1
+            signalAdapter = null
+        }
+        if (vaultFile.exists()) {
+            VaultHeader.shredSlot(vaultFile, slot)
+            overwriteRandomVaultRegion(WRAP_BASE_OFFSET + slot * WRAP_STRIDE, BUNDLE_BLOB_SIZE)
+        }
+        val jf = journalFile(slot)
+        val wipeLen = maxOf(if (jf.exists()) jf.length() else 0L, DUMMY_JOURNAL_SIZE)
+        fillWithCsprng(jf, wipeLen)
+    }
+
+    /** Returns raw 64-byte bundle [journalMk || identitySeed]; caller MUST zeroize! */
+    private fun provisionSlotWithJournalLocked(
+        slot: Int,
+        passphrase: CharArray,
+        keepOpen: Boolean,
+        seedMessages: List<String> = emptyList()
+    ): ByteArray {
+        val jf = journalFile(slot)
+        if (jf.exists()) jf.delete()
+
+        val slotMk = VaultHeader.provisionSlot(
+            vaultFile,
+            slot,
+            passphrase,
+            argonMemoryKib,
+            argonIterations
+        )
+        val created = AeadJournal.createNew(jf)
+        val seed = CryptoPrimitives.randomBytes(SEED_BYTES)
+        val bundle = ByteArray(BUNDLE_PLAIN_SIZE)
+        created.masterKey.copyInto(bundle, 0)
+        seed.copyInto(bundle, KEY_BYTES)
+        try {
+            sealAndWriteBundle(slot, slotMk, created.masterKey, seed)
+            if (seedMessages.isNotEmpty()) {
+                val baseTs = System.currentTimeMillis() - (seedMessages.size * 60_000L)
+                seedMessages.forEachIndexed { idx, line ->
+                    val trimmed = line.trim()
+                    if (trimmed.isNotEmpty()) {
+                        val recJson = buildCoverRecordJson(
+                            id = "seed-$slot-$idx",
+                            text = trimmed,
+                            ts = baseTs + idx * 60_000L,
+                            out = idx % 2 == 1
+                        )
+                        created.journal.append(RecordType.DATA, recJson.toByteArray(Charsets.UTF_8))
+                    }
+                }
+            }
+            if (keepOpen) {
+                activeJournal = created.journal
+                activeLayer = slot
+                signalAdapter = SignalProtocolAdapter(seed)
+            } else {
+                created.journal.close()
+            }
+            return bundle
+        } finally {
+            CryptoPrimitives.zeroize(slotMk)
+            CryptoPrimitives.zeroize(created.masterKey)
+            CryptoPrimitives.zeroize(seed)
+        }
+    }
+
+    private fun sealAndWriteBundle(
+        slot: Int,
+        slotMk: ByteArray,
+        journalMk: ByteArray,
+        identitySeed: ByteArray
+    ) {
+        val plain = ByteArray(BUNDLE_PLAIN_SIZE)
+        journalMk.copyInto(plain, 0)
+        identitySeed.copyInto(plain, KEY_BYTES)
+        val nonce = CryptoPrimitives.randomBytes(12)
+        val aad = "slot${slot}-bundle/v1".toByteArray(Charsets.UTF_8)
+        val sealed = CryptoPrimitives.aesGcmSeal(slotMk, nonce, plain, aad)
+        CryptoPrimitives.zeroize(plain)
+
+        val blob = ByteArray(BUNDLE_BLOB_SIZE)
+        nonce.copyInto(blob, 0)
+        sealed.copyInto(blob, 12)
+
+        RandomAccessFile(vaultFile, "rw").use { raf ->
+            raf.seek(WRAP_BASE_OFFSET + slot * WRAP_STRIDE)
+            raf.write(blob)
+            raf.fd.sync()
+        }
+    }
+
+    private fun readAndUnwrapBundle(slot: Int, slotMk: ByteArray): ByteArray {
+        val blob = ByteArray(BUNDLE_BLOB_SIZE)
+        RandomAccessFile(vaultFile, "r").use { raf ->
+            raf.seek(WRAP_BASE_OFFSET + slot * WRAP_STRIDE)
+            raf.readFully(blob)
+        }
+        val nonce = blob.copyOfRange(0, 12)
+        val sealed = blob.copyOfRange(12, BUNDLE_BLOB_SIZE)
+        val aad = "slot${slot}-bundle/v1".toByteArray(Charsets.UTF_8)
+        return CryptoPrimitives.aesGcmOpen(slotMk, nonce, sealed, aad)
+    }
+
+    private fun fillWithCsprng(file: File, sizeBytes: Long) {
+        RandomAccessFile(file, "rw").use { raf ->
+            raf.setLength(sizeBytes)
+            raf.seek(0)
+            var written = 0L
+            val chunk = ByteArray(32 * 1024)
+            while (written < sizeBytes) {
+                CryptoPrimitives.randomBytes(chunk.size).copyInto(chunk)
+                val toWrite = minOf(chunk.size.toLong(), sizeBytes - written).toInt()
+                raf.write(chunk, 0, toWrite)
+                written += toWrite
+            }
+            raf.fd.sync()
+        }
+    }
+
+    private fun overwriteRandomVaultRegion(offset: Long, len: Int) {
+        if (!vaultFile.exists()) return
+        RandomAccessFile(vaultFile, "rw").use { raf ->
+            raf.seek(offset)
+            raf.write(CryptoPrimitives.randomBytes(len))
+            raf.fd.sync()
+        }
+    }
+
+    private fun buildCoverRecordJson(id: String, text: String, ts: Long, out: Boolean): String {
+        val escText = buildString(text.length + 8) {
+            for (c in text) {
+                when (c) {
+                    '\\' -> append("\\\\")
+                    '"' -> append("\\\"")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    else -> append(c)
+                }
+            }
+        }
+        return """{"id":"$id","peer":"contact-cover","sender":"Friend","text":"$escText","ts":$ts,"out":$out}"""
+    }
+
+    private fun closeActiveLocked() {
+        activeJournal?.let { runCatching { it.close() } }
+        activeJournal = null
+        activeLayer = -1
+        signalAdapter = null
+    }
+}
