@@ -166,8 +166,8 @@ class DualPasswordAndCryptoTest {
     }
 
     @Test
-    fun `optional wrong-attempt threshold wipes primary only after N consecutive failures`() {
-        val engine = newEngine("wipe-threshold-3")
+    fun `successful layer B unlock resets wrong attempt counter`() {
+        val engine = newEngine("wipe-threshold-layer-b-reset")
         engine.setupVault(
             primaryPassphrase = "real-3",
             secondaryPassphrase = "fake-3",
@@ -180,14 +180,20 @@ class DualPasswordAndCryptoTest {
 
         assertTrue(engine.unlockVault("bad-1") is DualVaultEngine.UnlockOutcome.Failed)
         assertTrue(engine.unlockVault("bad-2") is DualVaultEngine.UnlockOutcome.Failed)
-        val valid = engine.unlockVault("real-3")
-        assertTrue(valid is DualVaultEngine.UnlockOutcome.Unlocked && valid.slotIndex == 0)
+
+        val decoy = engine.unlockVault("fake-3")
+        assertTrue(decoy is DualVaultEngine.UnlockOutcome.Unlocked && decoy.slotIndex == 1)
         engine.lockVault()
 
-        assertTrue(engine.unlockVault("bad-a") is DualVaultEngine.UnlockOutcome.Failed)
-        assertTrue(engine.unlockVault("bad-b") is DualVaultEngine.UnlockOutcome.Failed)
-        assertTrue(engine.unlockVault("bad-c") is DualVaultEngine.UnlockOutcome.Failed)
+        assertTrue(engine.unlockVault("bad-3") is DualVaultEngine.UnlockOutcome.Failed)
+        assertTrue(engine.unlockVault("bad-4") is DualVaultEngine.UnlockOutcome.Failed)
+        val primary = engine.unlockVault("real-3")
+        assertTrue(primary is DualVaultEngine.UnlockOutcome.Unlocked && primary.slotIndex == 0)
+        engine.lockVault()
 
+        assertTrue(engine.unlockVault("bad-5") is DualVaultEngine.UnlockOutcome.Failed)
+        assertTrue(engine.unlockVault("bad-6") is DualVaultEngine.UnlockOutcome.Failed)
+        assertTrue(engine.unlockVault("bad-7") is DualVaultEngine.UnlockOutcome.Failed)
         assertTrue(engine.unlockVault("real-3") is DualVaultEngine.UnlockOutcome.Failed)
         assertTrue(engine.unlockVault("fake-3") is DualVaultEngine.UnlockOutcome.Unlocked)
         engine.lockVault()
