@@ -185,7 +185,18 @@ class _ChatScreenState extends State<ChatScreen> {
     if (_isLockingOrShredding) return;
     _isLockingOrShredding = true;
     _clearSensitiveUiState();
-    await widget.api.lockVault();
+    try {
+      await widget.api.lockVault();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Vault lock could not be confirmed: ${e.runtimeType}'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+      }
+    }
     if (!mounted) return;
     Navigator.of(context).pushReplacement(
       MaterialPageRoute(builder: (_) => const UnlockScreen()),
@@ -200,8 +211,10 @@ class _ChatScreenState extends State<ChatScreen> {
       builder: (ctx) => AlertDialog(
         title: Text('Crypto-Shred $layerLabel?'),
         content: const Text(
-          'This overwrites the active key slot and AEAD journal with CSPRNG random bytes '
-          'and zeroizes all in-memory keys. The other password layer remains untouched.\n\n'
+          'This attempts to overwrite the active key slot and AEAD journal with random bytes '
+          'and clear app-owned key buffers. Flash storage, backups, and immutable runtime copies '
+          'may retain data, so physical erasure cannot be guaranteed. The other password layer '
+          'is intended to remain available if the wipe completes successfully.\n\n'
           'This action is irreversible.',
         ),
         actions: [
