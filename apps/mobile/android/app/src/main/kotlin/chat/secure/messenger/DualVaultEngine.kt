@@ -226,18 +226,26 @@ class DualVaultEngine(
                     CryptoPrimitives.zeroize(criticalChars)
                 }
                 if (criticalBundle != null) {
+                    var layerAWiped = false
                     try {
                         synchronized(lock) {
                             closeActiveLocked()
-                            // Permanently wipe Layer A (Slot 0 + key wrap + journal_0.bin) FIRST
+                            // Complete all Layer A overwrite targets before reporting a wipe.
                             shredSlotOnlyLocked(0)
-                            // Open Layer B cleanly with fake data intact
+                            layerAWiped = true
+                            // Open Layer B only after Layer A wipe has completed.
                             openJournalFromBundleLocked(1, criticalBundle)
                             policyStore.putInt(KEY_FAILED_ATTEMPTS, 0)
                         }
                         return UnlockOutcome.Unlocked(1)
                     } catch (_: Exception) {
-                        return UnlockOutcome.Failed("Invalid passphrase")
+                        return UnlockOutcome.Failed(
+                            if (layerAWiped) {
+                                "Layer A wipe completed, but Layer B could not be opened. Try Password B or C again."
+                            } else {
+                                "Critical wipe was incomplete. Do not assume Layer A has been erased."
+                            }
+                        )
                     } finally {
                         CryptoPrimitives.zeroize(criticalBundle)
                     }
