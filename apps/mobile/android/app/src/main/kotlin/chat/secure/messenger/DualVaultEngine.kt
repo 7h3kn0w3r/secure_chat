@@ -361,32 +361,46 @@ class DualVaultEngine(
     fun resetAllVaults() {
         synchronized(lock) {
             closeActiveLocked()
+            var failure: Exception? = null
+            fun attempt(action: () -> Unit) {
+                try {
+                    action()
+                } catch (e: Exception) {
+                    if (failure == null) failure = e else failure?.addSuppressed(e)
+                }
+            }
+
             for (slot in 0 until VaultHeader.SLOT_COUNT) {
                 val jf = journalFile(slot)
                 if (jf.exists()) {
-                    // Do not unlink any old plaintext-encrypted journal until its full
-                    // current extent has been overwritten and synced.
-                    fillWithCsprng(jf, maxOf(jf.length(), DUMMY_JOURNAL_SIZE))
-                    if (!jf.delete()) {
-                        RandomAccessFile(jf, "rw").use { raf ->
+                    attempt {
+                        // Do not unlink any old journal until its full current
+                        // extent has been overwritten and synced.
+                        fillWithCsprng(jf, maxOf(jf.length(), DUMMY_JOURNAL_SIZE))
+                        if (!jf.delete()) {
+                            RandomAccessFile(jf, "rw").use { raf ->
+                                raf.setLength(0)
+                                raf.fd.sync()
+                            }
+                        }
+                    }
+                }
+            }
+            if (vaultFile.exists()) {
+                attempt {
+                    // Wrapped bundles and the critical-password slot live beyond the
+                    // 256-byte header. Overwrite the entire container before unlinking it.
+                    fillWithCsprng(vaultFile, maxOf(vaultFile.length(), CONTAINER_SIZE))
+                    if (!vaultFile.delete()) {
+                        RandomAccessFile(vaultFile, "rw").use { raf ->
                             raf.setLength(0)
                             raf.fd.sync()
                         }
                     }
                 }
             }
-            if (vaultFile.exists()) {
-                // Wrapped bundles and the critical-password slot live beyond the
-                // 256-byte header. Overwrite the entire container before unlinking it.
-                fillWithCsprng(vaultFile, maxOf(vaultFile.length(), CONTAINER_SIZE))
-                if (!vaultFile.delete()) {
-                    RandomAccessFile(vaultFile, "rw").use { raf ->
-                        raf.setLength(0)
-                        raf.fd.sync()
-                    }
-                }
-            }
             policyStore.putInt(KEY_FAILED_ATTEMPTS, 0)
+            failure?.let { throw IllegalStateException("One or more vault reset wipes failed", it) }
         }
     }
 
