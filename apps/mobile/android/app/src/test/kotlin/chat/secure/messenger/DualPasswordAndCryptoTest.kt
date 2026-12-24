@@ -240,4 +240,203 @@ class DualPasswordAndCryptoTest {
         assertTrue(engine.unlockVault("crit-3") is DualVaultEngine.UnlockOutcome.Unlocked)
         engine.lockVault()
     }
+
+    @Test
+    fun `signal adapter rejects peer public key whose sha256 does not match fingerprint`() {
+        val alice = SignalProtocolAdapter(CryptoPrimitives.randomBytes(32))
+        val bob = SignalProtocolAdapter(CryptoPrimitives.randomBytes(32))
+        val mallory = SignalProtocolAdapter(CryptoPrimitives.randomBytes(32))
+
+        var rejected = false
+        try {
+            alice.registerPeerPublicKey(bob.getPublicIdentityFingerprint(), mallory.getPublicKeyBytes())
+        } catch (_: IllegalArgumentException) {
+            rejected = true
+        }
+        assertTrue("Mismatched peer public key must be rejected", rejected)
+        assertFalse(alice.hasPeerPublicKey(bob.getPublicIdentityFingerprint()))
+    }
+
+    @Test
+    fun `failed critical wipe looks exactly like a wrong password`() {
+        val engine = newEngine("critical-wipe-failure")
+        engine.setupVault(
+            primaryPassphrase = "real-cw",
+            secondaryPassphrase = "fake-cw",
+            criticalPassphrase = "crit-cw"
+        )
+        engine.lockVault()
+
+        val wrongOutcome = engine.unlockVault("definitely-wrong") as DualVaultEngine.UnlockOutcome.Failed
+
+        // Replace journal_0.bin with a directory so RandomAccessFile("rw") fails deterministically
+        val jf0 = engine.journalFile(0)
+        assertTrue(jf0.delete())
+        assertTrue(jf0.mkdir())
+
+        val critFail = engine.unlockVault("crit-cw") as DualVaultEngine.UnlockOutcome.Failed
+        assertEquals(wrongOutcome.message, critFail.message)
+    }
+
+    @Test
+    fun `failed wrong-attempt policy wipe looks like wrong password and retries on next attempt`() {
+        val store = InMemoryPolicyStore()
+        val engine = DualVaultEngine(
+            filesDir = tmp.newFolder("policy-wipe-retry"),
+            policyStore = store,
+            argonMemoryKib = 1024,
+            argonIterations = 1
+        )
+        engine.setupVault(
+            primaryPassphrase = "real-pr",
+            secondaryPassphrase = "fake-pr",
+            wipeOnWrongEnabled = true,
+            wipeWrongThreshold = 2
+        )
+        engine.appendRecord(RecordType.DATA, "sensitive".toByteArray())
+        engine.lockVault()
+
+        // First wrong attempt increments counter to 1
+        val f1 = engine.unlockVault("wrong-1") as DualVaultEngine.UnlockOutcome.Failed
+        assertEquals("Invalid passphrase", f1.message)
+        assertEquals(1, store.getInt("failed_unlock_attempts", -1))
+
+        // Block journal_0.bin wipe by replacing it with a directory
+        val jf0 = engine.journalFile(0)
+        assertTrue(jf0.delete())
+        assertTrue(jf0.mkdir())
+
+        // Second wrong attempt hits threshold, wipe fails, returns same generic message, keeps counter >= threshold
+        val f2 = engine.unlockVault("wrong-2") as DualVaultEngine.UnlockOutcome.Failed
+        assertEquals("Invalid passphrase", f2.message)
+        assertTrue(store.getInt("failed_unlock_attempts", 0) >= 2)
+
+        // Restore journal_0.bin as a writable file; next wrong attempt must retry the wipe immediately
+        assertTrue(jf0.delete())
+        jf0.writeBytes(ByteArray(DualVaultEngine.DUMMY_JOURNAL_SIZE.toInt()) { 0x42 })
+        val f3 = engine.unlockVault("wrong-3") as DualVaultEngine.UnlockOutcome.Failed
+        assertEquals("Invalid passphrase", f3.message)
+        assertEquals(0, store.getInt("failed_unlock_attempts", -1))
+
+        // journal_0.bin should now be overwritten with CSPRNG bytes (not all 0x42)
+        val afterBytes = jf0.readBytes()
+        assertFalse(afterBytes.all { it == 0x42.toByte() })
+        assertTrue(engine.unlockVault("real-pr") is DualVaultEngine.UnlockOutcome.Failed)
+    }
+
+    @Test
+    fun `full reset wipes vault and journals and resets failed attempt counter`() {
+        val store = InMemoryPolicyStore()
+        val engine = DualVaultEngine(
+            filesDir = tmp.newFolder("full-reset"),
+            policyStore = store,
+            argonMemoryKib = 1024,
+            argonIterations = 1
+        )
+        engine.setupVault(
+            primaryPassphrase = "real-rst",
+            secondaryPassphrase = "fake-rst",
+            wipeOnWrongEnabled = true,
+            wipeWrongThreshold = 5
+        )
+        engine.lockVault()
+        engine.unlockVault("bad-1")
+        engine.unlockVault("bad-2")
+        assertEquals(2, store.getInt("failed_unlock_attempts", -1))
+
+        engine.resetAllVaults()
+        assertFalse(engine.isInitialized())
+        assertFalse(engine.vaultFile.exists())
+        assertFalse(engine.journalFile(0).exists())
+        assertFalse(engine.journalFile(1).exists())
+        assertEquals(0, store.getInt("failed_unlock_attempts", -1))
+    }
+
+    @Test
+    fun `bundle wipe overwrites wrapped bundle region on shred`() {
+        val engine = newEngine("bundle-wipe")
+        engine.setupVault(
+            primaryPassphrase = "real-bw",
+            secondaryPassphrase = "fake-bw"
+        )
+        val before = ByteArray(DualVaultEngine.BUNDLE_BLOB_SIZE)
+        RandomAccessFile(engine.vaultFile, "r").use { raf ->
+            raf.seek(DualVaultEngine.WRAP_BASE_OFFSET)
+            raf.readFully(before)
+        }
+        engine.lockVault()
+        engine.shredLayer(0)
+
+        val after = ByteArray(DualVaultEngine.BUNDLE_BLOB_SIZE)
+        RandomAccessFile(engine.vaultFile, "r").use { raf ->
+            raf.seek(DualVaultEngine.WRAP_BASE_OFFSET)
+            raf.readFully(after)
+        }
+        assertFalse("Wrapped bundle region must be overwritten on shred", before.contentEquals(after))
+    }
+
+    @Test
+    fun `rotation wipe overwrites old layer B journal and updates passwords`() {
+        val engine = newEngine("rotation-wipe")
+        engine.setupVault(
+            primaryPassphrase = "real-rot",
+            secondaryPassphrase = "fake-old",
+            criticalPassphrase = "crit-old"
+        )
+        engine.lockVault()
+
+        val oldB = engine.unlockVault("fake-old") as DualVaultEngine.UnlockOutcome.Unlocked
+        assertEquals(1, oldB.slotIndex)
+        engine.appendRecord(RecordType.DATA, "old decoy secret".toByteArray())
+        engine.lockVault()
+
+        val rotated = engine.updateSecondaryPasswords(
+            primaryPassphrase = "real-rot",
+            newSecondaryPassphrase = "fake-new",
+            newCriticalPassphrase = "crit-new"
+        )
+        assertTrue(rotated is DualVaultEngine.UnlockOutcome.Unlocked && rotated.slotIndex == 1)
+
+        // Old secondary & critical passwords no longer work
+        assertTrue(engine.unlockVault("fake-old") is DualVaultEngine.UnlockOutcome.Failed)
+        assertTrue(engine.unlockVault("crit-old") is DualVaultEngine.UnlockOutcome.Failed)
+
+        // New secondary password opens a fresh Layer B with zero old records
+        val newB = engine.unlockVault("fake-new") as DualVaultEngine.UnlockOutcome.Unlocked
+        assertEquals(1, newB.slotIndex)
+        assertTrue(engine.readAllRecords().isEmpty())
+        engine.lockVault()
+
+        // New critical password works and shreds Layer A
+        val newC = engine.unlockVault("crit-new") as DualVaultEngine.UnlockOutcome.Unlocked
+        assertEquals(1, newC.slotIndex)
+        engine.lockVault()
+        assertTrue(engine.unlockVault("real-rot") is DualVaultEngine.UnlockOutcome.Failed)
+    }
+
+    @Test
+    fun `failed attempt counter increments and triggers wipe at threshold`() {
+        val store = InMemoryPolicyStore()
+        val engine = DualVaultEngine(
+            filesDir = tmp.newFolder("counter-test"),
+            policyStore = store,
+            argonMemoryKib = 1024,
+            argonIterations = 1
+        )
+        engine.setupVault(
+            primaryPassphrase = "real-cnt",
+            secondaryPassphrase = "fake-cnt",
+            wipeOnWrongEnabled = true,
+            wipeWrongThreshold = 3
+        )
+        engine.lockVault()
+
+        assertTrue(engine.unlockVault("x1") is DualVaultEngine.UnlockOutcome.Failed)
+        assertEquals(1, store.getInt("failed_unlock_attempts", -1))
+        assertTrue(engine.unlockVault("x2") is DualVaultEngine.UnlockOutcome.Failed)
+        assertEquals(2, store.getInt("failed_unlock_attempts", -1))
+        assertTrue(engine.unlockVault("x3") is DualVaultEngine.UnlockOutcome.Failed)
+        assertEquals(0, store.getInt("failed_unlock_attempts", -1))
+        assertTrue(engine.unlockVault("real-cnt") is DualVaultEngine.UnlockOutcome.Failed)
+    }
 }

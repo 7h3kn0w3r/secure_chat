@@ -452,6 +452,14 @@ class AeadJournalTest {
         } catch (_: JournalOpenException) { /* expected */ }
     }
 
+    @Test
+    fun zeroize_charArrayClearsAndHandlesNull() {
+        CryptoPrimitives.zeroize(null as CharArray?)
+        val chars = "super-secret-passphrase".toCharArray()
+        CryptoPrimitives.zeroize(chars)
+        assertTrue("All chars must be zeroed", chars.all { it == '\u0000' })
+    }
+
     companion object {
         const val VAULT_TEST_SIZE = 1024L * 1024
     }
