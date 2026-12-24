@@ -176,6 +176,8 @@ class _UnlockScreenState extends State<UnlockScreen> {
         _isBusy = false;
         _errorText = 'Unlock error: ${e.runtimeType}';
       });
+    } finally {
+      _unlockCtrl.clear();
     }
   }
 
@@ -185,8 +187,9 @@ class _UnlockScreenState extends State<UnlockScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('Reset & Wipe All Vaults?'),
         content: const Text(
-          'This overwrites Layer A, Layer B, and Critical Slot with CSPRNG random bytes '
-          'and returns to 3-Password Setup.',
+          'This attempts to overwrite the complete vault container and both journals with '
+          'random bytes before resetting. Flash storage, backups, filesystem snapshots, and '
+          'runtime copies may retain data; physical erasure cannot be guaranteed.',
         ),
         actions: [
           TextButton(
@@ -202,13 +205,29 @@ class _UnlockScreenState extends State<UnlockScreen> {
       ),
     );
     if (confirmed == true) {
-      await _api.resetAllVaults();
-      _unlockCtrl.clear();
-      if (!mounted) return;
       setState(() {
-        _isInitialized = false;
+        _isBusy = true;
         _errorText = null;
       });
+      try {
+        await _api.resetAllVaults();
+        if (!mounted) return;
+        _unlockCtrl.clear();
+        _primaryCtrl.clear();
+        _secondaryCtrl.clear();
+        _criticalCtrl.clear();
+        setState(() {
+          _isInitialized = false;
+          _isBusy = false;
+          _errorText = null;
+        });
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _isBusy = false;
+          _errorText = 'Reset wipe failed: ${e.runtimeType}. Do not assume all data was erased.';
+        });
+      }
     }
   }
 
@@ -273,7 +292,7 @@ class _UnlockScreenState extends State<UnlockScreen> {
         const Text(
           '1) Password A -> Real Chats (Layer A)\n'
           '2) Password B -> Fake Chats (Layer B, keeps A safe)\n'
-          '3) Critical Password -> Opens Layer B + PERMANENTLY WIPES Layer A',
+          '3) Critical Password -> Opens Layer B + attempts to wipe Layer A',
           textAlign: TextAlign.center,
           style: TextStyle(fontSize: 12, color: Colors.grey, height: 1.35),
         ),
@@ -387,12 +406,12 @@ class _UnlockScreenState extends State<UnlockScreen> {
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: const Text(
-                      '3. Critical Panic Password (Wipes Layer A!)',
+                      '3. Critical Panic Password (Attempts Layer A Wipe)',
                       style: TextStyle(
                           fontSize: 13.5, fontWeight: FontWeight.w600),
                     ),
                     subtitle: const Text(
-                      'Opens the SAME Layer B (Fake Data) while PERMANENTLY crypto-shredding Layer A.',
+                      'Opens the SAME Layer B while attempting to overwrite Layer A key material and journal. Flash erasure is not guaranteed.',
                       style: TextStyle(fontSize: 11.5, color: Colors.grey),
                     ),
                     value: _enableCritical,
@@ -407,7 +426,7 @@ class _UnlockScreenState extends State<UnlockScreen> {
                       enableSuggestions: false,
                       autocorrect: false,
                       decoration: InputDecoration(
-                        labelText: 'Critical Password (Opens B + Shreds A)',
+                        labelText: 'Critical Password (Opens B + Attempts A Wipe)',
                         prefixIcon: const Icon(Icons.warning_amber_rounded,
                             color: Colors.redAccent),
                         suffixIcon: IconButton(
