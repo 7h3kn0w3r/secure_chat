@@ -170,9 +170,21 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  void _clearSensitiveUiState() {
+    _syncTimer?.cancel();
+    _netPollTimer?.cancel();
+    _messages.clear();
+    _msgController.clear();
+    _peerNames.clear();
+    _ownFingerprint = null;
+    _activePeerFingerprint = 'self';
+    _activePeerLabel = 'Self-Test (Loopback)';
+  }
+
   Future<void> _lockAndSwitchPassword() async {
     if (_isLockingOrShredding) return;
     _isLockingOrShredding = true;
+    _clearSensitiveUiState();
     await widget.api.lockVault();
     if (!mounted) return;
     Navigator.of(context).pushReplacement(
@@ -202,7 +214,19 @@ class _ChatScreenState extends State<ChatScreen> {
             onPressed: () async {
               Navigator.of(ctx).pop();
               _isLockingOrShredding = true;
-              await widget.api.shredLayer(widget.currentDatasetLayer);
+              _clearSensitiveUiState();
+              try {
+                await widget.api.shredLayer(widget.currentDatasetLayer);
+              } catch (e) {
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text('Shred operation failed: ${e.runtimeType}'),
+                      backgroundColor: Colors.redAccent,
+                    ),
+                  );
+                }
+              }
               if (!mounted) return;
               Navigator.of(context).pushReplacement(
                 MaterialPageRoute(builder: (_) => const UnlockScreen()),
@@ -609,8 +633,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   void dispose() {
-    _netPollTimer?.cancel();
-    _syncTimer?.cancel();
+    _clearSensitiveUiState();
     _msgController.dispose();
     _scrollController.dispose();
     if (!_isLockingOrShredding) {
