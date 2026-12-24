@@ -3,6 +3,7 @@ package chat.secure.messenger
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Base64
+import chat.secure.storage.journal.CryptoPrimitives
 import chat.secure.storage.journal.RecordType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -340,8 +341,11 @@ class MessengerBridgeImpl(private val context: Context) : MessengerNativeApi {
                 val nowMs = System.currentTimeMillis()
                 val msgId = "msg-$nowMs-${UUID.randomUUID().toString().take(8)}"
                 val plaintextBytes = messageText.toByteArray(Charsets.UTF_8)
-
-                val envelope = adapter.encryptMessage(targetFp, plaintextBytes)
+                val envelope = try {
+                    adapter.encryptMessage(targetFp, plaintextBytes)
+                } finally {
+                    CryptoPrimitives.zeroize(plaintextBytes)
+                }
 
                 val journalRecordJson = JSONObject().apply {
                     put("id", msgId)
@@ -352,7 +356,11 @@ class MessengerBridgeImpl(private val context: Context) : MessengerNativeApi {
                     put("out", true)
                 }.toString().toByteArray(Charsets.UTF_8)
 
-                engine.appendRecord(RecordType.DATA, journalRecordJson)
+                try {
+                    engine.appendRecord(RecordType.DATA, journalRecordJson)
+                } finally {
+                    CryptoPrimitives.zeroize(journalRecordJson)
+                }
 
                 val packedCiphertext = envelope.ephemeralPubKey + envelope.ciphertext
                 val payload = JSONObject().apply {
@@ -396,7 +404,11 @@ class MessengerBridgeImpl(private val context: Context) : MessengerNativeApi {
         scope.launch {
             try {
                 val list = engine.readAllRecords().mapIndexed { idx, bytes ->
-                    parseJournalDisplayMessage(idx, String(bytes, Charsets.UTF_8), contactFingerprint)
+                    try {
+                        parseJournalDisplayMessage(idx, String(bytes, Charsets.UTF_8), contactFingerprint)
+                    } finally {
+                        CryptoPrimitives.zeroize(bytes)
+                    }
                 }
                 callback(Result.success(list))
             } catch (e: Exception) {
@@ -450,7 +462,11 @@ class MessengerBridgeImpl(private val context: Context) : MessengerNativeApi {
                     )
 
                     val plaintext = runCatching { adapter.decryptMessage(env) }.getOrNull() ?: continue
-                    val text = String(plaintext, Charsets.UTF_8)
+                    val text = try {
+                        String(plaintext, Charsets.UTF_8)
+                    } finally {
+                        CryptoPrimitives.zeroize(plaintext)
+                    }
 
                     val journalRecordJson = JSONObject().apply {
                         put("id", id)
@@ -461,7 +477,11 @@ class MessengerBridgeImpl(private val context: Context) : MessengerNativeApi {
                         put("out", false)
                     }.toString().toByteArray(Charsets.UTF_8)
 
-                    engine.appendRecord(RecordType.DATA, journalRecordJson)
+                    try {
+                        engine.appendRecord(RecordType.DATA, journalRecordJson)
+                    } finally {
+                        CryptoPrimitives.zeroize(journalRecordJson)
+                    }
                     seenIncomingIds.add(id)
                     newMessages.add(DisplayMessage(
                         messageId = id,
@@ -489,11 +509,15 @@ class MessengerBridgeImpl(private val context: Context) : MessengerNativeApi {
         seenIncomingIds.clear()
         runCatching {
             engine.readAllRecords().forEach { bytes ->
-                val obj = runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull()
-                    ?: return@forEach
-                val id = obj.optString("id", "")
-                if (id.isNotEmpty() && !obj.optBoolean("out", true)) {
-                    seenIncomingIds.add(id)
+                try {
+                    val obj = runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull()
+                        ?: return@forEach
+                    val id = obj.optString("id", "")
+                    if (id.isNotEmpty() && !obj.optBoolean("out", true)) {
+                        seenIncomingIds.add(id)
+                    }
+                } finally {
+                    CryptoPrimitives.zeroize(bytes)
                 }
             }
         }
