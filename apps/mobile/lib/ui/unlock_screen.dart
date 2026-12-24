@@ -3,14 +3,16 @@ import '../bridge/messenger_bridge.g.dart';
 import 'chat_screen.dart';
 
 class UnlockScreen extends StatefulWidget {
-  const UnlockScreen({super.key});
+  final MessengerNativeApi? api;
+
+  const UnlockScreen({super.key, this.api});
 
   @override
   State<UnlockScreen> createState() => _UnlockScreenState();
 }
 
 class _UnlockScreenState extends State<UnlockScreen> {
-  final MessengerNativeApi _api = MessengerNativeApi();
+  late final MessengerNativeApi _api = widget.api ?? MessengerNativeApi();
 
   bool _isLoading = true;
   bool _isInitialized = false;
@@ -67,6 +69,7 @@ class _UnlockScreenState extends State<UnlockScreen> {
   }
 
   Future<void> _handleSetup() async {
+    if (_isBusy) return;
     final p1 = _primaryCtrl.text;
     final p2 = _enableLayerB ? _secondaryCtrl.text : '';
     final p3 = (_enableLayerB && _enableCritical) ? _criticalCtrl.text : '';
@@ -142,6 +145,7 @@ class _UnlockScreenState extends State<UnlockScreen> {
   }
 
   Future<void> _handleUnlock() async {
+    if (_isBusy) return;
     final passphrase = _unlockCtrl.text;
     if (passphrase.isEmpty) return;
 
@@ -227,6 +231,7 @@ class _UnlockScreenState extends State<UnlockScreen> {
           _isBusy = false;
           _errorText = 'Reset wipe failed: ${e.runtimeType}. Do not assume all data was erased.';
         });
+        await _loadVaultStatus();
       }
     }
   }
@@ -264,12 +269,14 @@ class _UnlockScreenState extends State<UnlockScreen> {
             ),
         ],
       ),
-      body: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24.0),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 460),
-            child: _isInitialized ? _buildUnlockForm() : _buildSetupForm(),
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(20.0),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: _isInitialized ? _buildUnlockForm() : _buildSetupForm(),
+            ),
           ),
         ),
       ),
