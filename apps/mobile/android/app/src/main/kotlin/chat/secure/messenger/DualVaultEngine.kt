@@ -364,17 +364,27 @@ class DualVaultEngine(
             for (slot in 0 until VaultHeader.SLOT_COUNT) {
                 val jf = journalFile(slot)
                 if (jf.exists()) {
-                    runCatching { fillWithCsprng(jf, maxOf(jf.length(), DUMMY_JOURNAL_SIZE)) }
-                    jf.delete()
+                    // Do not unlink any old plaintext-encrypted journal until its full
+                    // current extent has been overwritten and synced.
+                    fillWithCsprng(jf, maxOf(jf.length(), DUMMY_JOURNAL_SIZE))
+                    if (!jf.delete()) {
+                        RandomAccessFile(jf, "rw").use { raf ->
+                            raf.setLength(0)
+                            raf.fd.sync()
+                        }
+                    }
                 }
             }
             if (vaultFile.exists()) {
                 // Wrapped bundles and the critical-password slot live beyond the
                 // 256-byte header. Overwrite the entire container before unlinking it.
-                runCatching {
-                    fillWithCsprng(vaultFile, maxOf(vaultFile.length(), CONTAINER_SIZE))
+                fillWithCsprng(vaultFile, maxOf(vaultFile.length(), CONTAINER_SIZE))
+                if (!vaultFile.delete()) {
+                    RandomAccessFile(vaultFile, "rw").use { raf ->
+                        raf.setLength(0)
+                        raf.fd.sync()
+                    }
                 }
-                vaultFile.delete()
             }
             policyStore.putInt(KEY_FAILED_ATTEMPTS, 0)
         }
@@ -521,7 +531,17 @@ class DualVaultEngine(
         seedMessages: List<String> = emptyList()
     ): ByteArray {
         val jf = journalFile(slot)
-        if (jf.exists()) jf.delete()
+        if (jf.exists()) {
+            // Password rotation/re-provisioning must not merely unlink the old
+            // journal: overwrite its complete extent before creating a fresh one.
+            fillWithCsprng(jf, maxOf(jf.length(), DUMMY_JOURNAL_SIZE))
+            if (!jf.delete()) {
+                RandomAccessFile(jf, "rw").use { raf ->
+                    raf.setLength(0)
+                    raf.fd.sync()
+                }
+            }
+        }
 
         val slotMk = VaultHeader.provisionSlot(
             vaultFile,
@@ -610,13 +630,17 @@ class DualVaultEngine(
             raf.seek(0)
             var written = 0L
             val chunk = ByteArray(32 * 1024)
-            while (written < sizeBytes) {
-                CryptoPrimitives.randomBytes(chunk.size).copyInto(chunk)
-                val toWrite = minOf(chunk.size.toLong(), sizeBytes - written).toInt()
-                raf.write(chunk, 0, toWrite)
-                written += toWrite
+            try {
+                while (written < sizeBytes) {
+                    CryptoPrimitives.fillRandomBytes(chunk)
+                    val toWrite = minOf(chunk.size.toLong(), sizeBytes - written).toInt()
+                    raf.write(chunk, 0, toWrite)
+                    written += toWrite
+                }
+                raf.fd.sync()
+            } finally {
+                CryptoPrimitives.zeroize(chunk)
             }
-            raf.fd.sync()
         }
     }
 
