@@ -134,20 +134,35 @@ class DualVaultEngine(
             }
 
             // 3. Provision Slot 0 (Primary / Layer A) + keep open
-            val b0 = provisionSlotWithJournalLocked(0, primaryPassphrase.toCharArray(), keepOpen = true)
+            val primaryChars = primaryPassphrase.toCharArray()
+            val b0 = try {
+                provisionSlotWithJournalLocked(0, primaryChars, keepOpen = true)
+            } finally {
+                CryptoPrimitives.zeroize(primaryChars)
+            }
             CryptoPrimitives.zeroize(b0)
 
             // 4. Provision Slot 1 (Normal Fake / Layer B) and optional Slot 2 (Critical Panic -> Layer B)
             if (secondaryPassphrase.isNotEmpty()) {
-                val b1 = provisionSlotWithJournalLocked(
-                    1,
-                    secondaryPassphrase.toCharArray(),
-                    keepOpen = false,
-                    seedMessages = initialDecoyMessages
-                )
+                val secondaryChars = secondaryPassphrase.toCharArray()
+                val b1 = try {
+                    provisionSlotWithJournalLocked(
+                        1,
+                        secondaryChars,
+                        keepOpen = false,
+                        seedMessages = initialDecoyMessages
+                    )
+                } finally {
+                    CryptoPrimitives.zeroize(secondaryChars)
+                }
                 try {
                     if (criticalPassphrase.isNotEmpty()) {
-                        writeCriticalSlotLocked(criticalPassphrase.toCharArray(), b1)
+                        val criticalChars = criticalPassphrase.toCharArray()
+                        try {
+                            writeCriticalSlotLocked(criticalChars, b1)
+                        } finally {
+                            CryptoPrimitives.zeroize(criticalChars)
+                        }
                     }
                 } finally {
                     CryptoPrimitives.zeroize(b1)
@@ -171,12 +186,17 @@ class DualVaultEngine(
             return UnlockOutcome.Failed("Invalid passphrase")
         }
 
-        val unlockResult = VaultHeader.tryUnlock(
-            vaultFile,
-            passphrase.toCharArray(),
-            argonMemoryKib,
-            argonIterations
-        )
+        val passphraseChars = passphrase.toCharArray()
+        val unlockResult = try {
+            VaultHeader.tryUnlock(
+                vaultFile,
+                passphraseChars,
+                argonMemoryKib,
+                argonIterations
+            )
+        } finally {
+            CryptoPrimitives.zeroize(passphraseChars)
+        }
 
         when (unlockResult) {
             is VaultHeader.UnlockResult.Dataset -> {
@@ -186,9 +206,8 @@ class DualVaultEngine(
                 try {
                     bundle = readAndUnwrapBundle(slot, slotMk)
                     openJournalFromBundle(slot, bundle)
-                    if (slot == 0) {
-                        policyStore.putInt(KEY_FAILED_ATTEMPTS, 0)
-                    }
+                    // Any valid credential starts a new consecutive-failure window.
+                    policyStore.putInt(KEY_FAILED_ATTEMPTS, 0)
                     return UnlockOutcome.Unlocked(slot)
                 } catch (_: Exception) {
                     return UnlockOutcome.Failed("Invalid passphrase")
@@ -200,7 +219,12 @@ class DualVaultEngine(
 
             VaultHeader.UnlockResult.NoMatch -> {
                 // Check Critical Panic Slot 2 (opens Layer B AND permanently shreds Layer A!)
-                val criticalBundle = tryUnlockCriticalSlot(passphrase.toCharArray())
+                val criticalChars = passphrase.toCharArray()
+                val criticalBundle = try {
+                    tryUnlockCriticalSlot(criticalChars)
+                } finally {
+                    CryptoPrimitives.zeroize(criticalChars)
+                }
                 if (criticalBundle != null) {
                     try {
                         synchronized(lock) {
@@ -249,12 +273,17 @@ class DualVaultEngine(
             return UnlockOutcome.Failed("Critical password must differ from both Password A and Password B")
         }
 
-        val verify = VaultHeader.tryUnlock(
-            vaultFile,
-            primaryPassphrase.toCharArray(),
-            argonMemoryKib,
-            argonIterations
-        )
+        val primaryChars = primaryPassphrase.toCharArray()
+        val verify = try {
+            VaultHeader.tryUnlock(
+                vaultFile,
+                primaryChars,
+                argonMemoryKib,
+                argonIterations
+            )
+        } finally {
+            CryptoPrimitives.zeroize(primaryChars)
+        }
         val verifiedPrimary = (verify as? VaultHeader.UnlockResult.Dataset)?.also {
             CryptoPrimitives.zeroize(it.masterKey)
         }?.slotIndex == 0
@@ -265,10 +294,20 @@ class DualVaultEngine(
 
         synchronized(lock) {
             if (activeLayer == 1) closeActiveLocked()
-            val b1 = provisionSlotWithJournalLocked(1, newSecondaryPassphrase.toCharArray(), keepOpen = false)
+            val secondaryChars = newSecondaryPassphrase.toCharArray()
+            val b1 = try {
+                provisionSlotWithJournalLocked(1, secondaryChars, keepOpen = false)
+            } finally {
+                CryptoPrimitives.zeroize(secondaryChars)
+            }
             try {
                 if (newCriticalPassphrase.isNotEmpty()) {
-                    writeCriticalSlotLocked(newCriticalPassphrase.toCharArray(), b1)
+                    val criticalChars = newCriticalPassphrase.toCharArray()
+                    try {
+                        writeCriticalSlotLocked(criticalChars, b1)
+                    } finally {
+                        CryptoPrimitives.zeroize(criticalChars)
+                    }
                 } else {
                     overwriteRandomVaultRegion(CRITICAL_SLOT_OFFSET, CRITICAL_BLOB_SIZE)
                 }
@@ -285,12 +324,17 @@ class DualVaultEngine(
         wipeWrongThreshold: Int
     ): Boolean {
         if (!vaultFile.exists()) return false
-        val verify = VaultHeader.tryUnlock(
-            vaultFile,
-            primaryPassphrase.toCharArray(),
-            argonMemoryKib,
-            argonIterations
-        )
+        val primaryChars = primaryPassphrase.toCharArray()
+        val verify = try {
+            VaultHeader.tryUnlock(
+                vaultFile,
+                primaryChars,
+                argonMemoryKib,
+                argonIterations
+            )
+        } finally {
+            CryptoPrimitives.zeroize(primaryChars)
+        }
         val verifiedPrimary = (verify as? VaultHeader.UnlockResult.Dataset)?.also {
             CryptoPrimitives.zeroize(it.masterKey)
         }?.slotIndex == 0
@@ -325,7 +369,11 @@ class DualVaultEngine(
                 }
             }
             if (vaultFile.exists()) {
-                runCatching { overwriteRandomVaultRegion(0L, VaultHeader.VAULT_HEADER_SIZE) }
+                // Wrapped bundles and the critical-password slot live beyond the
+                // 256-byte header. Overwrite the entire container before unlinking it.
+                runCatching {
+                    fillWithCsprng(vaultFile, maxOf(vaultFile.length(), CONTAINER_SIZE))
+                }
                 vaultFile.delete()
             }
             policyStore.putInt(KEY_FAILED_ATTEMPTS, 0)
@@ -453,6 +501,7 @@ class DualVaultEngine(
             activeJournal?.let { j -> runCatching { j.cryptoShred() } }
             activeJournal = null
             activeLayer = -1
+            signalAdapter?.let { adapter -> runCatching { adapter.destroy() } }
             signalAdapter = null
         }
         if (vaultFile.exists()) {
@@ -600,6 +649,7 @@ class DualVaultEngine(
         activeJournal?.let { runCatching { it.close() } }
         activeJournal = null
         activeLayer = -1
+        signalAdapter?.let { adapter -> runCatching { adapter.destroy() } }
         signalAdapter = null
     }
 }
