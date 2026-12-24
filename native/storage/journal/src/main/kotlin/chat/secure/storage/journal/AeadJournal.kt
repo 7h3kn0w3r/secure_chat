@@ -350,6 +350,7 @@ class AeadJournal private constructor(
         val st = readAllWithStatus()
         nextSeq = st.records.size.toLong()
         st.records.lastOrNull { it.type == RecordType.SNAPSHOT }?.let {
+            CryptoPrimitives.zeroize(prevSnapshotDigest)
             prevSnapshotDigest = it.payload.copyOfRange(0, 32)
         }
     }
@@ -393,6 +394,7 @@ class AeadJournal private constructor(
     fun cryptoShred() {
         check(!closed)
         CryptoPrimitives.zeroize(masterKey)
+        CryptoPrimitives.zeroize(prevSnapshotDigest)
         closed = true
         RandomAccessFile(file, "rw").use { raf ->
             val len = maxOf(raf.length(), 128 * 1024L)
