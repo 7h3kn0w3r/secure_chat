@@ -1,6 +1,5 @@
 package chat.secure.storage.journal
 
-import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -86,9 +85,9 @@ object CryptoPrimitives {
         MessageDigest.isEqual(a, b)
 
     /**
-     * Best-effort in-memory wipe. JVM GC makes strong guarantees impossible;
-     * we never hold key material in immutable Strings and we wipe every
-     * reference we control. Honest limitation, documented in ADR-004.
+     * Best-effort wipe for mutable byte buffers owned by this application.
+     * JVM/JCA internals, immutable Strings, provider-owned key copies, and
+     * garbage-collected runtime copies cannot be guaranteed to be erased.
      */
     fun zeroize(arr: ByteArray?) {
         if (arr != null) arr.fill(0)
