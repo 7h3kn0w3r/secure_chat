@@ -101,17 +101,18 @@ class SignalProtocolAdapter(identitySeed: ByteArray) {
                 )
             ) { "Invalid X25519 peer public key" }
 
-            messageKey = CryptoPrimitives.hkdfSha256(
+            val derivedKey = CryptoPrimitives.hkdfSha256(
                 sharedSecret,
                 ephemeralPublic,
                 "sc-e2ee/msg/v1".toByteArray(Charsets.UTF_8),
                 32
             )
+            messageKey = derivedKey
             val seq = nextSeq++
             val nonce = CryptoPrimitives.randomBytes(12)
             val aad = "$ownFingerprint:$recipientFingerprint:$seq".toByteArray(Charsets.UTF_8)
             val ciphertext = try {
-                CryptoPrimitives.aesGcmSeal(messageKey, nonce, plaintext, aad)
+                CryptoPrimitives.aesGcmSeal(derivedKey, nonce, plaintext, aad)
             } finally {
                 CryptoPrimitives.zeroize(aad)
             }
@@ -147,16 +148,17 @@ class SignalProtocolAdapter(identitySeed: ByteArray) {
                 )
             ) { "Invalid X25519 ephemeral public key" }
 
-            messageKey = CryptoPrimitives.hkdfSha256(
+            val derivedKey = CryptoPrimitives.hkdfSha256(
                 sharedSecret,
                 envelope.ephemeralPubKey,
                 "sc-e2ee/msg/v1".toByteArray(Charsets.UTF_8),
                 32
             )
+            messageKey = derivedKey
             val aad = "${envelope.senderFingerprint}:${envelope.recipientFingerprint}:${envelope.sequence}"
                 .toByteArray(Charsets.UTF_8)
             return try {
-                CryptoPrimitives.aesGcmOpen(messageKey, envelope.nonce, envelope.ciphertext, aad)
+                CryptoPrimitives.aesGcmOpen(derivedKey, envelope.nonce, envelope.ciphertext, aad)
             } finally {
                 CryptoPrimitives.zeroize(aad)
             }
