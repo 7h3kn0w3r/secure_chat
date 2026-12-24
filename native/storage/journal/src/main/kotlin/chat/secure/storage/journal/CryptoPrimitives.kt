@@ -36,8 +36,9 @@ object CryptoPrimitives {
         val result = ByteArray(length)
         try {
             mac.init(SecretKeySpec(actualSalt, "HmacSHA256"))
-            prk = mac.doFinal(ikm)
-            mac.init(SecretKeySpec(prk, "HmacSHA256"))
+            val pseudoRandomKey = mac.doFinal(ikm)
+            prk = pseudoRandomKey
+            mac.init(SecretKeySpec(pseudoRandomKey, "HmacSHA256"))
 
             var offset = 0
             var counter = 1
