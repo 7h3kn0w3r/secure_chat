@@ -15,9 +15,9 @@ The project started as a Tor-only, two-slot encrypted Android messenger prototyp
 | Area | Original Baseline (`2026-11-16`) | Renewed Release (`2026-12-01`) |
 |---|---|---|
 | **Network Transport** | Embedded `tor-android` daemon (`:tor` process) + `.onion` relay (ADR-002) | **Skipped Tor → Direct HTTP/HTTPS Relay** (`DirectTransport.kt`, `DIRECT_LAN_MODE`), default `http://192.168.1.7:8080` for immediate Wi-Fi/LAN testing with friends + USB `adb reverse` (`127.0.0.1:8080`) |
-| **Vault Passwords** | 2 passwords (Slot 0 Primary, Slot 1 Decoy — not wired in UI) | **3-Password Vault (`DualVaultEngine.kt`)**: Password A (Real Layer A), Password B (Normal Fake Layer B keeping A intact), and **Critical Password C** (opens Layer B AND permanently crypto-shreds Layer A) |
+| **Vault Passwords** | 2 passwords (Slot 0 Primary, Slot 1 Decoy — not wired in UI) | **3-Password Vault (`DualVaultEngine.kt`)**: Password A (Real Layer A), Password B (Normal Fake Layer B keeping A intact), and **Critical Password C** (opens Layer B and attempts to crypto-shred Layer A) |
 | **AEAD Journal** | Bug in `AeadJournal.kt` (`writeHeader`/`readAndVerifyRegionId` passed 32B `head` as plaintext instead of empty plaintext, breaking `openExisting`) | **Fixed** to match `aead-journal-design.md` Section 3 (64-byte header + 16-byte GCM tag), verified by `openExisting_validMasterKeyReopens_and_wrongKeyRejected` |
-| **Session E2EE** | `SignalProtocolAdapter.kt` used random per-call salt that prevented peer decryption | **Real BouncyCastle `1.87` Ephemeral X25519 ECDH + HKDF-SHA256 + AES-256-GCM** with distinct deterministic X25519 identities for Layer A vs Layer B |
+| **Session E2EE** | `SignalProtocolAdapter.kt` used random per-call salt that prevented peer decryption | **BouncyCastle `1.87` sender-ephemeral X25519 + HKDF-SHA256 + AES-256-GCM** with distinct deterministic X25519 identities for Layer A vs Layer B |
 | **Flutter UI & Bridge** | Skeleton Dart UI with `Future.delayed` mock and unimplemented `MethodChannel` | **Fully Wired** `MethodChannel("chat.secure.messenger/native")`: 3-Password setup/unlock, pre-seeded fake chats, Live Wi-Fi Friends directory (`/api/v1/peers`), `DisplayName`, quick lock/switch, and active-layer shred |
 
 ---
@@ -38,7 +38,7 @@ The project started as a Tor-only, two-slot encrypted Android messenger prototyp
 │  MainActivity.kt (FLAG_SECURE + MethodChannel router)              │
 │  MessengerBridgeImpl.kt                                            │
 │  ├─ DualVaultEngine.kt       (3-Slot Argon2id + Critical Shred)    │
-│  ├─ SignalProtocolAdapter.kt (X25519 Ephemeral ECDH + AES-256-GCM) │
+│  ├─ SignalProtocolAdapter.kt (sender-ephemeral X25519 + AES-GCM) │
 │  ├─ DirectTransport.kt       (HttpURLConnection HTTP/HTTPS)        │
 │  └─ :journal module          (VaultHeader.kt + AeadJournal.kt)     │
 └───────────────────────────────┬────────────────────────────────────┘
@@ -66,7 +66,7 @@ The project started as a Tor-only, two-slot encrypted Android messenger prototyp
 |---|---|---|---|
 | **Password 1 (Primary A)** | **Layer A** (`Slot 0`, `journal_0.bin`, Identity A) | Opens real private chats & real X25519 identity | Intact |
 | **Password 2 (Normal Fake B)** | **Layer B** (`Slot 1`, `journal_1.bin`, Identity B) | Opens fake/cover chats & decoy X25519 identity cleanly | **Preserved** — you can lock & return to Layer A later |
-| **Password 3 (Critical / Panic C)** | **Layer B** (`Slot 2` → opens `journal_1.bin`, Identity B) | Opens the **same** Layer B fake chats seamlessly | **PERMANENTLY CRYPTO-SHREDDED** before Layer B returns! |
+| **Password 3 (Critical / Panic C)** | **Layer B** (`Slot 2` → opens `journal_1.bin`, Identity B) | Opens the **same** Layer B fake chats seamlessly | **Crypto-shred attempted** before Layer B returns; physical erasure is not guaranteed on flash storage. |
 | *Wrong / Typo Password* | *None* | Returns `"Invalid passphrase"` (`NoMatch`) | Preserved by default (optional N-attempt auto-wipe configurable in Setup/Settings) |
 
 ### 3.2 Container Binary Layout (`vault.bin` — Fixed 1,048,576 Bytes / 1 MiB)
@@ -87,7 +87,7 @@ vault.bin (1 MiB, OS-CSPRNG filled everywhere unused):
 - **Unprovisioned / Shredded Slots:** Indistinguishable random bytes matching full container entropy.
 
 ### 3.3 What Happens Inside `shredSlotOnlyLocked(0)` When Critical Password C Is Entered
-1. If active, closes `journal_0.bin` and clears in-memory references.
+1. If active, crypto-shreds the open journal key, destroys the app-owned X25519 private-key buffer, and clears active references.
 2. Calls `VaultHeader.shredSlot(vaultFile, 0)` → overwrites bytes `14..89` with 76 OS-CSPRNG bytes + `fsync()`.
 3. Overwrites `vault.bin` bytes `512..603` (Slot 0 key wrap) with 92 OS-CSPRNG bytes + `fsync()`.
 4. Overwrites the entire length of `journal_0.bin` (`max(length, 128 KiB)`) with OS-CSPRNG bytes + `fsync()`.
@@ -104,10 +104,14 @@ vault.bin (1 MiB, OS-CSPRNG filled everywhere unused):
 | Journal Record Key & Nonce | `HKDF-SHA256(MK, regionId, "sc-journal/..." \|\| seq \|\| type)` | JCA `HmacSHA256` | `AeadJournal.kt`, `CryptoPrimitives.kt` |
 | Journal Record AEAD | `AES/GCM/NoPadding` (256-bit key, 96-bit nonce, 128-bit tag, padded 4096B blocks) | Android JCA | `AeadJournal.kt` |
 | Identity Keys | Deterministic `X25519` derived from sealed per-layer 32B seed via `HKDF-SHA256` | BouncyCastle `1.87` | `SignalProtocolAdapter.kt` |
-| End-to-End Message Encryption | Fresh per-message Ephemeral `X25519Agreement` + `HKDF-SHA256` + `AES-256-GCM` (`AAD = senderFp:recipientFp:seq`) | BouncyCastle `1.87` + JCA | `SignalProtocolAdapter.kt` |
+| End-to-End Message Encryption | Fresh sender-side ephemeral X25519 scalar + recipient static identity public key, `HKDF-SHA256`, `AES-256-GCM` (`AAD = senderFp:recipientFp:seq`) | BouncyCastle `1.87` + JCA | `SignalProtocolAdapter.kt` |
 | Screen Protection | `WindowManager.LayoutParams.FLAG_SECURE` | Android Window | `MainActivity.kt` |
 
 ---
+
+### Message-Key Security Limitation
+
+The current envelope uses a fresh sender-side ephemeral X25519 key but derives the shared secret against the recipient's long-term static identity public key. It does not implement a Double Ratchet or another ratchet. Consequently, it does **not** provide forward secrecy: later compromise of a recipient's static private identity key may expose previously recorded ciphertext addressed to that identity. The adapter name is a project class name; this is not the Signal Protocol.
 
 ## 5. Direct LAN Relay & Backend API (`backend/`)
 
@@ -153,7 +157,8 @@ powershell -ExecutionPolicy Bypass -File "F:\CTF\Secure Chat\secure-chat\backend
 1. **No Tor Anonymity in This Build:** Tor was intentionally skipped per user request (`DIRECT_LAN_MODE`). Source IP and relay timing are visible on the local network unless wrapped in TLS/HTTPS or an external tunnel.
 2. **Cleartext HTTP Enabled for LAN Convenience:** `network_security_config.xml` allows HTTP so local `http://192.168.x.x:8080` relays work without TLS certificates; **do not** use plain HTTP over untrusted public networks.
 3. **Coercion Boundaries:** Once Critical Password C wipes Layer A, Layer A is unrecoverable even by the owner; conversely, if a persistent coercer already knows the app supports hidden volumes and refuses to accept Layer B, no deniable-storage scheme defeats sustained coercion.
-4. **Flash Remnants & JVM GC:** `cryptoShred()` destroys cryptographic derivability via CSPRNG overwrites, though raw NAND flash wear-leveling or JVM heap GC timing may leave transient artifacts (Phase 5 forensic study deferred).
+4. **Best-Effort Storage Wipe & Runtime Memory:** CSPRNG overwrite and mutable-buffer zeroization are best-effort. NAND flash wear-levelling, filesystem snapshots, backups, copied data, JVM/Dart immutable strings, and garbage-collected runtime copies can retain data; the app cannot guarantee physical erasure.
 5. **Demo Release Keystore:** `apps/mobile/android/app/release.keystore` (`SecureChat2026!`) is stored in repo for reproducible verification; rotate to a private secrets-managed keystore before public release.
 6. **Live On-Device UI Test of This Exact APK:** No physical Android device was connected via USB during the `2026-12-01` build (`adb devices` was empty); runtime verification of `DualVaultEngine` and `SignalProtocolAdapter` was executed via JUnit on JVM.
 7. **No Independent Audit:** No external third-party security firm has audited this codebase.
+8. **Branch Verification:** The changes in `security-harden/crypto-wipe-2026-12-24` have not yet been built or tested on a local Android/Flutter toolchain.
