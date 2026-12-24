@@ -1,53 +1,91 @@
 # Secure Chat
 
-Privacy-first, end-to-end encrypted Android messenger built with a strict **Flutter UI / Kotlin Security Core** isolation boundary (ADR-001) and a **3-Password Hidden Vault** (`DualVaultEngine`).
+Privacy-first, end-to-end encrypted Android messenger built with a strict **Flutter UI / Kotlin Security Core** isolation boundary and a **two-layer, three-password hidden vault** (`DualVaultEngine`).
 
-> **Current Build Mode (`2026-12-01`):** Direct LAN / Wi-Fi Relay mode (Tor skipped per owner request) with **3-Password Critical-Wipe Vault**. For the original Tor-only FCT-1 on-device proof (`2026-11-16`), see `evidence/` and `apps/mobile/fct1/`. **No component is independently audited.**
+> **Build Mode:** Direct LAN / Wi-Fi Relay (`DIRECT_LAN_MODE`, Tor intentionally skipped).
+> **Security Notice:** No independent third-party audit has been completed. This app uses sender-ephemeral X25519 + HKDF-SHA256 + AES-256-GCM (it is **not** the Signal Protocol / Double Ratchet and does **not** provide forward secrecy).
 
-## Key Features (Post-Renewal)
+## Key Features
 
-- **3-Password Hidden Vault (`DualVaultEngine.kt` + `VaultHeader.kt` + `AeadJournal.kt`):**
-  1. **Password 1 (Layer A — Primary):** Unlocks real chats (`journal_0.bin`) and real X25519 identity.
-  2. **Password 2 (Layer B — Normal Fake):** Unlocks fake cover chats (`journal_1.bin`) and decoy X25519 identity **without** erasing Layer A.
-  3. **Password 3 (Critical / Panic):** Unlocks the **same Layer B** fake chats while **immediately and permanently crypto-shredding Layer A** (overwriting Slot 0, wrapped key bundle, and `journal_0.bin` with OS CSPRNG bytes).
-- **End-to-End Encryption (`SignalProtocolAdapter.kt`):** Ephemeral X25519 ECDH + HKDF-SHA256 + AES-256-GCM via BouncyCastle `1.87`. Each layer maintains a completely independent cryptographic identity.
-- **Direct LAN Relay & Friends Directory (`DirectTransport.kt` + `backend/`):** Connects directly over Wi-Fi/LAN (`http://192.168.1.7:8080` default) or USB `adb reverse` (`127.0.0.1:8080`) with live `/api/v1/peers` discovery.
-- **ADR-001 UI Isolation & `FLAG_SECURE`:** Dart receives only display strings and public fingerprints; screenshots/screen-recording blocked in `MainActivity.kt`.
+- **Two-Layer, Three-Password Vault (`DualVaultEngine.kt` + `VaultHeader.kt` + `AeadJournal.kt`):**
+  1. **Password A (Slot 0):** Unlocks Layer A (`journal_0.bin`).
+  2. **Password B (Slot 1):** Unlocks Layer B (`journal_1.bin`) **without** erasing Layer A.
+  3. **Password C (Slot 2):** Unlocks the **same** Layer B while attempting to crypto-shred Layer A (overwriting Slot 0, its wrapped bundle, and `journal_0.bin` with CSPRNG bytes).
+- **Single-Field Unlock & Layer UI Parity:** After setup, unlock shows exactly one passphrase field. Layer A and Layer B chat screens share identical titles, colors, hints, dialogs, and fingerprint labels.
+- **End-to-End Encryption (`SignalProtocolAdapter.kt`):** Ephemeral X25519 ECDH + HKDF-SHA256 + AES-256-GCM via BouncyCastle `1.87`, with strict SHA-256 peer-key verification and no fallback to the sender's own key.
+- **Best-Effort Memory & Wipe Hygiene:** `CryptoPrimitives.zeroize()` for byte/char buffers, retryable wrong-attempt policy wipes, generic `"Invalid passphrase"` failure masking, and immediate UI clearing/async guards on lock or shred.
+- **Direct LAN Relay (`backend/` + `DirectTransport.kt`):** Lightweight Go in-memory ciphertext relay with `/api/v1/peers` discovery, `/api/v1/prekeys`, and `/api/v1/messages`.
+- **`FLAG_SECURE`:** Screenshots, screen recording, and recents previews are blocked in `MainActivity.kt`.
+- **Android Adaptive Icon:** Separate dark charcoal background, transparent teal foreground, and monochrome layer for Android 13+ themed icons.
+
+## Architecture Overview
+
+```text
+Flutter UI (Dart)
+   └── MethodChannel ("chat.secure.messenger/native", FLAG_SECURE)
+          └── Kotlin Security Core (Android)
+                 ├── DualVaultEngine   ──► VaultHeader (vault.bin, 1 MiB)
+                 │                     └── AeadJournal (journal_0.bin / journal_1.bin)
+                 ├── SignalProtocolAdapter (X25519 + HKDF-SHA256 + AES-256-GCM)
+                 └── DirectTransport   ──► Go Relay (backend/, HTTP JSON)
+```
 
 ## Quick Start
 
-1. **Install Release APK** on Android 12+ (`minSdk 31`):
-   - APK: `release/app-release.apk` (`55,389,732` bytes, RSA-4096 signed, SHA-256 `C52D18BF4C6C77C90621B24B3C2B52203975C2E5131B63396E9BC397FBA266B0`)
-   ```powershell
-   & "D:\DFIRTOOLS\Sdk\platform-tools\adb.exe" install -r "release\app-release.apk"
-   ```
-2. **Start Go Relay Server** (optional; 3-Password local vault also works offline):
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File "backend\start-direct-relay.ps1"
-   ```
+### 1. Start the Go Direct LAN Relay (Windows PowerShell)
+```powershell
+cd backend
+.\start-direct-relay.ps1
+```
+- Allows connections on your private Wi-Fi (`http://<PC_IP>:8080`, default port `8080`).
+- Safely handles `adb.exe` startup stderr on both PowerShell 5.1 and 7+.
+- If using USB debugging instead of Wi-Fi, an authorized device automatically gets `adb reverse tcp:8080 tcp:8080` (`http://127.0.0.1:8080`).
 
-## Documentation & Reports
+### 2. Install on Android 12+ (`minSdk 31`)
+```powershell
+adb install -r path\to\app-release.apk
+```
+Or sideload the APK from [GitHub Releases](https://github.com/7h3kn0w3r/secure_chat/releases).
+
+### 3. Build & Test
+```powershell
+# Kotlin unit tests
+cd apps\mobile\android
+.\gradlew.bat :journal:test :app:testDebugUnitTest
+
+# Flutter analysis & widget tests
+cd apps\mobile
+flutter analyze
+flutter test
+
+# Go backend tests
+cd backend
+go test -v ./...
+
+# Release APK (requires local key.properties / keystore)
+cd apps\mobile
+flutter build apk --release
+```
+
+## Documentation
 
 | Document | Contents |
 |---|---|
-| `docs/PROJECT-DOCUMENTATION.md` | Full post-renewal technical, cryptographic, 3-password, and operator guide |
-| `docs/FINAL-EXPLANATION.md` | Detailed architectural walkthrough, bug-fix notes, and risk register |
-| `FINAL-REPORT.md` | Authoritative status matrix and honest verification record |
-| `docs/architecture/decisions/` | ADR-001..004 design decisions |
-| `docs/security/` | AEAD journal format, cryptography rules, threat model |
+| [docs/TECHNICAL_DOCUMENTATION.md](docs/TECHNICAL_DOCUMENTATION.md) | Documentation index, project overview, tech stack, and source file walkthrough |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System architecture, Flutter–Kotlin isolation, and Mermaid diagrams |
+| [docs/VAULT_AND_CRYPTO_SHREDDING.md](docs/VAULT_AND_CRYPTO_SHREDDING.md) | Two-layer, three-password vault layout, offsets, and crypto-shredding limitations |
+| [docs/SECURITY_AND_CRYPTOGRAPHY.md](docs/SECURITY_AND_CRYPTOGRAPHY.md) | Argon2id, X25519, HKDF-SHA256, AES-256-GCM, peer-key verification, and known concerns |
+| [docs/BACKEND_AND_RELAY.md](docs/BACKEND_AND_RELAY.md) | Go relay API, same-Wi-Fi workflow, and PowerShell startup script |
+| [docs/TESTING_AND_BUILD.md](docs/TESTING_AND_BUILD.md) | Build commands, automated test results, and manual Android checklist |
+| [docs/PRESENTATION_GUIDE.md](docs/PRESENTATION_GUIDE.md) | Slide-by-slide outline, talking points, demo workflow, and glossary |
 
-## Verification Summary (`2026-12-01`)
+## Security Limitations & Disclaimer
 
-| Check | Verdict |
-|---|---|
-| `native/storage/journal` (`./gradlew test`) | **16/16 PASS** |
-| `DualPasswordAndCryptoTest` (`./gradlew testDebugUnitTest`) | **4/4 PASS** (includes 3-Password Critical-Wipe test) |
-| Go Backend (`go test -v ./...`) | **PASS** |
-| ADR-001 Boundary (`python ci/enforce-boundary.py`) | **PASS** (with `DIRECT_LAN_MODE` warning) |
-| Flutter Analyzer (`flutter analyze`) | **0 issues** |
-| Release APK Signature (`apksigner verify`) | **PASS (Scheme v2, RSA-4096)** |
-| Independent Third-Party Audit | **None** |
+- **Not Signal Protocol / No Forward Secrecy:** Uses sender-ephemeral X25519 against the recipient's static identity key (no Double Ratchet).
+- **No Sender Authentication / Unauthenticated LAN Relay:** Envelopes are not sender-signed, and LAN HTTP traffic has no TLS or prekey authentication.
+- **Best-Effort Erasure Only:** File overwrites and `zeroize()` cannot guarantee physical deletion from Android flash storage (FTL/wear leveling) or erase immutable JVM/Dart runtime strings.
+- **No Independent Audit:** Use for educational/research evaluation, not high-stakes operational security.
 
 ## License
 
-AGPL-3.0. See `LICENSE.md`.
+AGPL-3.0. See [LICENSE.md](LICENSE.md).

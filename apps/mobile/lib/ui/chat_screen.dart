@@ -43,47 +43,54 @@ class _ChatScreenState extends State<ChatScreen> {
   Future<void> _loadInitialData() async {
     try {
       final sn = await widget.api.getOwnSafetyNumber();
-      if (mounted) setState(() => _ownFingerprint = sn);
+      if (!mounted || _isLockingOrShredding) return;
+      setState(() => _ownFingerprint = sn);
     } catch (_) {}
 
+    if (!mounted || _isLockingOrShredding) return;
     try {
       final msgs = await widget.api.getConversation(_activePeerFingerprint);
-      if (mounted) {
-        setState(() {
-          _messages.clear();
-          _messages.addAll(msgs);
-        });
-        _scrollToBottom();
-      }
+      if (!mounted || _isLockingOrShredding) return;
+      setState(() {
+        _messages.clear();
+        _messages.addAll(msgs);
+      });
+      _scrollToBottom();
     } catch (_) {}
 
+    if (!mounted || _isLockingOrShredding) return;
     _refreshPeerDirectory();
   }
 
   void _startPolling() {
     _refreshNetworkStatus();
     _netPollTimer = Timer.periodic(const Duration(seconds: 6), (_) {
+      if (_isLockingOrShredding) return;
       _refreshNetworkStatus();
       _refreshPeerDirectory();
     });
 
     // Poll every 2 seconds for snappy Wi-Fi LAN chat with friends
     _syncTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (_isLockingOrShredding) return;
       _syncIncoming();
     });
   }
 
   Future<void> _refreshNetworkStatus() async {
+    if (_isLockingOrShredding) return;
     try {
       final ns = await widget.api.getNetworkStatus();
-      if (mounted) setState(() => _netStatus = ns);
+      if (!mounted || _isLockingOrShredding) return;
+      setState(() => _netStatus = ns);
     } catch (_) {}
   }
 
   Future<void> _refreshPeerDirectory() async {
+    if (_isLockingOrShredding) return;
     try {
       final peers = await widget.api.getOnlinePeers();
-      if (!mounted) return;
+      if (!mounted || _isLockingOrShredding) return;
       setState(() {
         for (final p in peers) {
           if (p.name.isNotEmpty) {
@@ -95,12 +102,12 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _syncIncoming() async {
+    if (_isLockingOrShredding) return;
     try {
       final incoming = await widget.api.syncMessages();
-      if (mounted && incoming.isNotEmpty) {
-        setState(() => _messages.addAll(incoming));
-        _scrollToBottom();
-      }
+      if (!mounted || _isLockingOrShredding || incoming.isEmpty) return;
+      setState(() => _messages.addAll(incoming));
+      _scrollToBottom();
     } catch (_) {}
   }
 
@@ -118,14 +125,14 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _sendMessage() async {
     final text = _msgController.text.trim();
-    if (text.isEmpty || _isSending) return;
+    if (text.isEmpty || _isSending || _isLockingOrShredding) return;
 
     setState(() => _isSending = true);
     _msgController.clear();
 
     try {
       final res = await widget.api.sendMessage(_activePeerFingerprint, text);
-      if (!mounted) return;
+      if (!mounted || _isLockingOrShredding) return;
 
       setState(() {
         _isSending = false;
@@ -141,14 +148,14 @@ class _ChatScreenState extends State<ChatScreen> {
         }
       });
 
-      if (res.success && !res.relayed && mounted) {
+      if (res.success && !res.relayed && mounted && !_isLockingOrShredding) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Saved to local AEAD journal (relay offline).'),
+            content: Text('Saved locally (relay offline).'),
             duration: Duration(seconds: 2),
           ),
         );
-      } else if (!res.success && mounted) {
+      } else if (!res.success && mounted && !_isLockingOrShredding) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('Send failed: ${res.errorClass ?? "unknown"}'),
@@ -156,10 +163,12 @@ class _ChatScreenState extends State<ChatScreen> {
           ),
         );
       } else if (res.success && res.relayed && _activePeerFingerprint == 'self') {
-        Future.delayed(const Duration(milliseconds: 250), _syncIncoming);
+        Future.delayed(const Duration(milliseconds: 250), () {
+          if (mounted && !_isLockingOrShredding) _syncIncoming();
+        });
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || _isLockingOrShredding) return;
       setState(() => _isSending = false);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -170,10 +179,37 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  void _clearSensitiveUiState() {
+    _syncTimer?.cancel();
+    _netPollTimer?.cancel();
+    _messages.clear();
+    _msgController.clear();
+    _peerNames.clear();
+    _ownFingerprint = null;
+    _activePeerFingerprint = 'self';
+    _activePeerLabel = 'Self-Test (Loopback)';
+  }
+
   Future<void> _lockAndSwitchPassword() async {
     if (_isLockingOrShredding) return;
     _isLockingOrShredding = true;
-    await widget.api.lockVault();
+    if (mounted) {
+      setState(_clearSensitiveUiState);
+    } else {
+      _clearSensitiveUiState();
+    }
+    try {
+      await widget.api.lockVault();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Vault lock could not be confirmed: ${e.runtimeType}'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+      }
+    }
     if (!mounted) return;
     Navigator.of(context).pushReplacement(
       MaterialPageRoute(builder: (_) => const UnlockScreen()),
@@ -181,15 +217,15 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   void _handleShred() {
-    final layerLabel =
-        widget.currentDatasetLayer == 0 ? 'Layer A (Primary)' : 'Layer B (Hidden)';
+    if (_isLockingOrShredding) return;
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Crypto-Shred $layerLabel?'),
+        title: const Text('Erase Active Data?'),
         content: const Text(
-          'This overwrites the active key slot and AEAD journal with CSPRNG random bytes '
-          'and zeroizes all in-memory keys. The other password layer remains untouched.\n\n'
+          'This attempts to overwrite the active key material and encrypted message store with random bytes '
+          'and clear app-owned key buffers. Flash storage, backups, and immutable runtime copies '
+          'may retain data, so physical erasure cannot be guaranteed.\n\n'
           'This action is irreversible.',
         ),
         actions: [
@@ -201,14 +237,31 @@ class _ChatScreenState extends State<ChatScreen> {
             style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent),
             onPressed: () async {
               Navigator.of(ctx).pop();
+              if (_isLockingOrShredding) return;
               _isLockingOrShredding = true;
-              await widget.api.shredLayer(widget.currentDatasetLayer);
+              if (mounted) {
+                setState(_clearSensitiveUiState);
+              } else {
+                _clearSensitiveUiState();
+              }
+              try {
+                await widget.api.shredLayer(widget.currentDatasetLayer);
+              } catch (e) {
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text('Erase operation failed: ${e.runtimeType}'),
+                      backgroundColor: Colors.redAccent,
+                    ),
+                  );
+                }
+              }
               if (!mounted) return;
               Navigator.of(context).pushReplacement(
                 MaterialPageRoute(builder: (_) => const UnlockScreen()),
               );
             },
-            child: const Text('Confirm Shred'),
+            child: const Text('Confirm Erase'),
           ),
         ],
       ),
@@ -216,235 +269,270 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _showDoublePasswordAndSettingsDialog() async {
+    if (_isLockingOrShredding) return;
     final primaryVerifyCtrl = TextEditingController();
     final newDecoyCtrl = TextEditingController();
     final newCriticalCtrl = TextEditingController();
     final urlCtrl = TextEditingController(
         text: _netStatus?.serverUrl ?? 'http://192.168.1.7:8080');
-    final policy = widget.currentDatasetLayer == 0
-        ? await widget.api.getWipePolicy()
-        : null;
-    bool wipeOnWrong = policy?.wipeOnWrongEnabled ?? false;
-    int wipeThreshold = policy?.wipeWrongThreshold ?? 3;
-    String? feedback;
-    bool busy = false;
+    try {
+      final policy = widget.currentDatasetLayer == 0
+          ? await widget.api.getWipePolicy()
+          : null;
+      bool wipeOnWrong = policy?.wipeOnWrongEnabled ?? false;
+      int wipeThreshold = policy?.wipeWrongThreshold ?? 3;
+      String? feedback;
+      bool busy = false;
 
-    if (!mounted) return;
-    showDialog(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('Vault & Relay Settings'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: Colors.black26,
-                    borderRadius: BorderRadius.circular(8),
+      if (!mounted || _isLockingOrShredding) return;
+      await showDialog(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) => AlertDialog(
+            title: const Text('Vault & Relay Settings'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: Colors.black26,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Text(
+                      'Transport: Direct LAN/Wi-Fi Relay',
+                      style: TextStyle(fontSize: 12),
+                    ),
                   ),
-                  child: Text(
-                    'Active Vault: ${widget.currentDatasetLayer == 0 ? "Layer A (Primary)" : "Standard Profile"}\n'
-                    'Transport: Direct LAN/Wi-Fi Relay',
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                ),
-                if (widget.currentDatasetLayer == 0) ...[
-                  const SizedBox(height: 14),
+                  if (widget.currentDatasetLayer == 0) ...[
+                    const SizedBox(height: 14),
+                    const Text(
+                      'Rotate Backup & Emergency Passwords',
+                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                    ),
+                    const SizedBox(height: 6),
+                    TextField(
+                      controller: primaryVerifyCtrl,
+                      obscureText: true,
+                      enableSuggestions: false,
+                      autocorrect: false,
+                      decoration: const InputDecoration(
+                        labelText: 'Verify Current Password',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: newDecoyCtrl,
+                      obscureText: true,
+                      enableSuggestions: false,
+                      autocorrect: false,
+                      decoration: const InputDecoration(
+                        labelText: 'New Backup Password',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: newCriticalCtrl,
+                      obscureText: true,
+                      enableSuggestions: false,
+                      autocorrect: false,
+                      decoration: const InputDecoration(
+                        labelText: 'New Emergency Password',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      title: const Text('Auto-wipe on wrong tries',
+                          style: TextStyle(fontSize: 12)),
+                      value: wipeOnWrong,
+                      activeThumbColor: Colors.orangeAccent,
+                      onChanged: (v) => setDialogState(() => wipeOnWrong = v),
+                    ),
+                    if (wipeOnWrong)
+                      Wrap(
+                        spacing: 6,
+                        children: [1, 3, 5]
+                            .map((n) => ChoiceChip(
+                                  label: Text('$n try',
+                                      style: const TextStyle(fontSize: 11)),
+                                  selected: wipeThreshold == n,
+                                  onSelected: (_) =>
+                                      setDialogState(() => wipeThreshold = n),
+                                ))
+                            .toList(),
+                      ),
+                    const SizedBox(height: 6),
+                    ElevatedButton(
+                      onPressed: busy
+                          ? null
+                          : () async {
+                              setDialogState(() {
+                                busy = true;
+                                feedback = null;
+                              });
+                              final currentPw = primaryVerifyCtrl.text;
+                              final backupPw = newDecoyCtrl.text;
+                              final emergencyPw = newCriticalCtrl.text;
+                              String msg = '';
+                              try {
+                                if (backupPw.isNotEmpty) {
+                                  final res = await widget.api
+                                      .provisionSecondaryPasswords(
+                                    currentPw,
+                                    backupPw,
+                                    emergencyPw,
+                                  );
+                                  msg = res.success
+                                      ? 'Backup & emergency passwords saved.'
+                                      : (res.errorMessage ?? 'Update failed');
+                                }
+                                if (currentPw.isNotEmpty) {
+                                  final polOk =
+                                      await widget.api.updateWipePolicy(
+                                    currentPw,
+                                    wipeOnWrong,
+                                    wipeThreshold,
+                                  );
+                                  final polMsg = polOk
+                                      ? 'Policy updated.'
+                                      : 'Password verification failed.';
+                                  msg = msg.isEmpty ? polMsg : '$msg $polMsg';
+                                } else if (msg.isEmpty) {
+                                  msg = 'Enter current password to update.';
+                                }
+                              } catch (e) {
+                                msg = 'Update error: ${e.runtimeType}';
+                              } finally {
+                                primaryVerifyCtrl.clear();
+                                newDecoyCtrl.clear();
+                                newCriticalCtrl.clear();
+                              }
+                              if (!ctx.mounted) return;
+                              setDialogState(() {
+                                busy = false;
+                                feedback = msg;
+                              });
+                            },
+                      child: const Text('Save Security Settings'),
+                    ),
+                  ],
+                  const Divider(height: 22),
                   const Text(
-                    'Rotate Layer B & Critical Passwords',
+                    'Direct Relay Server URL',
                     style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                   ),
                   const SizedBox(height: 6),
                   TextField(
-                    controller: primaryVerifyCtrl,
-                    obscureText: true,
+                    controller: urlCtrl,
                     decoration: const InputDecoration(
-                      labelText: 'Verify Primary Password (Layer A)',
-                      border: OutlineInputBorder(),
-                      isDense: true,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: newDecoyCtrl,
-                    obscureText: true,
-                    decoration: const InputDecoration(
-                      labelText: 'New Normal Layer B Password (Fake)',
-                      border: OutlineInputBorder(),
-                      isDense: true,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: newCriticalCtrl,
-                    obscureText: true,
-                    decoration: const InputDecoration(
-                      labelText: 'New Critical Password (Opens B + Wipes A)',
+                      hintText: 'http://192.168.1.7:8080',
                       border: OutlineInputBorder(),
                       isDense: true,
                     ),
                   ),
                   const SizedBox(height: 6),
-                  SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    dense: true,
-                    title: const Text('Also wipe Layer A on wrong tries',
-                        style: TextStyle(fontSize: 12)),
-                    value: wipeOnWrong,
-                    activeThumbColor: Colors.orangeAccent,
-                    onChanged: (v) => setDialogState(() => wipeOnWrong = v),
+                  Wrap(
+                    spacing: 6,
+                    children: [
+                      ActionChip(
+                        label: const Text('Wi-Fi 192.168.1.7:8080',
+                            style: TextStyle(fontSize: 11)),
+                        onPressed: () => setDialogState(
+                            () => urlCtrl.text = 'http://192.168.1.7:8080'),
+                      ),
+                      ActionChip(
+                        label: const Text('USB 127.0.0.1:8080',
+                            style: TextStyle(fontSize: 11)),
+                        onPressed: () => setDialogState(
+                            () => urlCtrl.text = 'http://127.0.0.1:8080'),
+                      ),
+                    ],
                   ),
-                  if (wipeOnWrong)
-                    Wrap(
-                      spacing: 6,
-                      children: [1, 3, 5]
-                          .map((n) => ChoiceChip(
-                                label: Text('$n try',
-                                    style: const TextStyle(fontSize: 11)),
-                                selected: wipeThreshold == n,
-                                onSelected: (_) =>
-                                    setDialogState(() => wipeThreshold = n),
-                              ))
-                          .toList(),
-                    ),
-                  const SizedBox(height: 6),
-                  ElevatedButton(
+                  const SizedBox(height: 8),
+                  OutlinedButton(
                     onPressed: busy
                         ? null
                         : () async {
-                            setDialogState(() {
-                              busy = true;
-                              feedback = null;
-                            });
-                            String msg = '';
-                            if (newDecoyCtrl.text.isNotEmpty) {
-                              final res = await widget.api
-                                  .provisionSecondaryPasswords(
-                                primaryVerifyCtrl.text,
-                                newDecoyCtrl.text,
-                                newCriticalCtrl.text,
-                              );
-                              msg = res.success
-                                  ? 'Layer B & Critical passwords saved.'
-                                  : (res.errorMessage ?? 'Update failed');
+                            setDialogState(() => busy = true);
+                            final ns =
+                                await widget.api.setServerUrl(urlCtrl.text);
+                            if (mounted && !_isLockingOrShredding) {
+                              setState(() => _netStatus = ns);
+                              _refreshPeerDirectory();
                             }
-                            if (primaryVerifyCtrl.text.isNotEmpty) {
-                              final polOk = await widget.api.updateWipePolicy(
-                                primaryVerifyCtrl.text,
-                                wipeOnWrong,
-                                wipeThreshold,
-                              );
-                              final polMsg = polOk
-                                  ? 'Policy updated.'
-                                  : 'Primary password verification failed.';
-                              msg = msg.isEmpty ? polMsg : '$msg $polMsg';
-                            } else if (msg.isEmpty) {
-                              msg = 'Enter Primary Password A to update.';
-                            }
+                            if (!ctx.mounted) return;
                             setDialogState(() {
                               busy = false;
-                              feedback = msg;
+                              feedback = ns.statusText;
                             });
                           },
-                    child: const Text('Save Security Settings'),
+                    child: const Text('Update & Test Relay'),
                   ),
-                ],
-                const Divider(height: 22),
-                const Text(
-                  'Direct Relay Server URL',
-                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-                ),
-                const SizedBox(height: 6),
-                TextField(
-                  controller: urlCtrl,
-                  decoration: const InputDecoration(
-                    hintText: 'http://192.168.1.7:8080',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 6,
-                  children: [
-                    ActionChip(
-                      label: const Text('Wi-Fi 192.168.1.7:8080',
-                          style: TextStyle(fontSize: 11)),
-                      onPressed: () => setDialogState(
-                          () => urlCtrl.text = 'http://192.168.1.7:8080'),
-                    ),
-                    ActionChip(
-                      label: const Text('USB 127.0.0.1:8080',
-                          style: TextStyle(fontSize: 11)),
-                      onPressed: () => setDialogState(
-                          () => urlCtrl.text = 'http://127.0.0.1:8080'),
+                  if (feedback != null) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      feedback!,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: feedback!.contains('updated') ||
+                                feedback!.contains('Connected')
+                            ? Colors.greenAccent
+                            : Colors.orangeAccent,
+                      ),
                     ),
                   ],
-                ),
-                const SizedBox(height: 8),
-                OutlinedButton(
-                  onPressed: busy
-                      ? null
-                      : () async {
-                          setDialogState(() => busy = true);
-                          final ns = await widget.api.setServerUrl(urlCtrl.text);
-                          if (mounted) setState(() => _netStatus = ns);
-                          _refreshPeerDirectory();
-                          setDialogState(() {
-                            busy = false;
-                            feedback = ns.statusText;
-                          });
-                        },
-                  child: const Text('Update & Test Relay'),
-                ),
-                if (feedback != null) ...[
-                  const SizedBox(height: 10),
-                  Text(
-                    feedback!,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: feedback!.contains('updated') ||
-                              feedback!.contains('Connected')
-                          ? Colors.greenAccent
-                          : Colors.orangeAccent,
-                    ),
-                  ),
                 ],
-              ],
+              ),
             ),
+            actions: [
+              TextButton.icon(
+                icon: const Icon(Icons.swap_horiz),
+                label: const Text('Lock & Switch Password'),
+                onPressed: () {
+                  Navigator.of(ctx).pop();
+                  _lockAndSwitchPassword();
+                },
+              ),
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('Close'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton.icon(
-              icon: const Icon(Icons.swap_horiz),
-              label: const Text('Lock & Switch Password'),
-              onPressed: () {
-                Navigator.of(ctx).pop();
-                _lockAndSwitchPassword();
-              },
-            ),
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('Close'),
-            ),
-          ],
         ),
-      ),
-    );
+      );
+    } finally {
+      primaryVerifyCtrl.clear();
+      newDecoyCtrl.clear();
+      newCriticalCtrl.clear();
+      primaryVerifyCtrl.dispose();
+      newDecoyCtrl.dispose();
+      newCriticalCtrl.dispose();
+      urlCtrl.dispose();
+    }
   }
 
   Future<void> _showPeerAndIdentityDialog() async {
+    if (_isLockingOrShredding) return;
     final peerCtrl = TextEditingController(
         text: _activePeerFingerprint == 'self' ? '' : _activePeerFingerprint);
     final nickCtrl = TextEditingController();
-    List<PeerSummary> peers = await widget.api.getOnlinePeers();
-    bool loading = false;
+    try {
+      List<PeerSummary> peers = await widget.api.getOnlinePeers();
+      bool loading = false;
 
-    if (!mounted) return;
-    showDialog(
+      if (!mounted || _isLockingOrShredding) return;
+      await showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) {
@@ -457,9 +545,9 @@ class _ChatScreenState extends State<ChatScreen> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(
-                    'Your Layer ${widget.currentDatasetLayer == 0 ? "A" : "B"} Fingerprint:',
-                    style: const TextStyle(fontSize: 12, color: Colors.grey),
+                  const Text(
+                    'Your Fingerprint:',
+                    style: TextStyle(fontSize: 12, color: Colors.grey),
                   ),
                   const SizedBox(height: 4),
                   SelectableText(
@@ -500,10 +588,13 @@ class _ChatScreenState extends State<ChatScreen> {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      const Text(
-                        'Friends Online on Wi-Fi Relay',
-                        style: TextStyle(
-                            fontWeight: FontWeight.bold, fontSize: 13),
+                      const Expanded(
+                        child: Text(
+                          'Friends Online on Wi-Fi Relay',
+                          style: TextStyle(
+                              fontWeight: FontWeight.bold, fontSize: 13),
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
                       IconButton(
                         icon: loading
@@ -605,12 +696,15 @@ class _ChatScreenState extends State<ChatScreen> {
         },
       ),
     );
+    } finally {
+      peerCtrl.dispose();
+      nickCtrl.dispose();
+    }
   }
 
   @override
   void dispose() {
-    _netPollTimer?.cancel();
-    _syncTimer?.cancel();
+    _clearSensitiveUiState();
     _msgController.dispose();
     _scrollController.dispose();
     if (!_isLockingOrShredding) {
@@ -621,7 +715,6 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final isLayerA = widget.currentDatasetLayer == 0;
     final ns = _netStatus;
     final relayUp = ns?.isConnected ?? false;
 
@@ -630,28 +723,9 @@ class _ChatScreenState extends State<ChatScreen> {
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              children: [
-                Text(isLayerA ? 'Layer A — Primary' : 'Layer B — Decoy'),
-                const SizedBox(width: 8),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: isLayerA
-                        ? Colors.teal.withValues(alpha: 0.25)
-                        : Colors.amber.withValues(alpha: 0.22),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Text(
-                    isLayerA ? 'SLOT 0' : 'SLOT 1',
-                    style: TextStyle(
-                      fontSize: 10,
-                      color: isLayerA ? Colors.tealAccent : Colors.amberAccent,
-                    ),
-                  ),
-                ),
-              ],
+            const Text(
+              'Secure Chat',
+              overflow: TextOverflow.ellipsis,
             ),
             Row(
               children: [
@@ -661,9 +735,12 @@ class _ChatScreenState extends State<ChatScreen> {
                   color: relayUp ? Colors.greenAccent : Colors.orangeAccent,
                 ),
                 const SizedBox(width: 5),
-                Text(
-                  ns?.statusText ?? 'Checking relay...',
-                  style: const TextStyle(fontSize: 11, color: Colors.grey),
+                Expanded(
+                  child: Text(
+                    ns?.statusText ?? 'Checking relay...',
+                    style: const TextStyle(fontSize: 11, color: Colors.grey),
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ],
             ),
@@ -672,7 +749,7 @@ class _ChatScreenState extends State<ChatScreen> {
         actions: [
           IconButton(
             icon: const Icon(Icons.vpn_key_outlined, color: Colors.tealAccent),
-            tooltip: 'Double Password & Server Settings',
+            tooltip: 'Vault & Relay Settings',
             onPressed: _showDoublePasswordAndSettingsDialog,
           ),
           IconButton(
@@ -687,7 +764,7 @@ class _ChatScreenState extends State<ChatScreen> {
           ),
           IconButton(
             icon: const Icon(Icons.delete_forever, color: Colors.redAccent),
-            tooltip: 'Crypto-shred active layer',
+            tooltip: 'Erase active data',
             onPressed: _handleShred,
           ),
         ],
@@ -738,7 +815,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     child: Padding(
                       padding: const EdgeInsets.all(24.0),
                       child: Text(
-                        'No messages in ${isLayerA ? "Layer A" : "Layer B"} AEAD journal.\n'
+                        'No messages yet.\n'
                         'Tap the Friends icon above to pick a friend on Wi-Fi (${_netStatus?.serverUrl ?? "192.168.1.7:8080"}),\n'
                         'or lock the vault to switch passwords.',
                         textAlign: TextAlign.center,
@@ -761,14 +838,15 @@ class _ChatScreenState extends State<ChatScreen> {
                             ? Alignment.centerRight
                             : Alignment.centerLeft,
                         child: Container(
+                          constraints: BoxConstraints(
+                            maxWidth: MediaQuery.of(context).size.width * 0.78,
+                          ),
                           margin: const EdgeInsets.symmetric(vertical: 4),
                           padding: const EdgeInsets.symmetric(
                               horizontal: 14, vertical: 10),
                           decoration: BoxDecoration(
                             color: m.isOutgoing
-                                ? (isLayerA
-                                    ? Colors.teal[800]
-                                    : Colors.blueGrey[700])
+                                ? Colors.teal[800]
                                 : Colors.grey[850],
                             borderRadius: BorderRadius.circular(12),
                           ),
@@ -796,34 +874,38 @@ class _ChatScreenState extends State<ChatScreen> {
                     },
                   ),
           ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            color: const Color(0xFF1E1E1E),
-            child: Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _msgController,
-                    decoration: InputDecoration(
-                      hintText:
-                          'Message $_activePeerLabel (${isLayerA ? "Layer A" : "Layer B"})...',
-                      border: InputBorder.none,
-                    ),
-                    onSubmitted: (_) => _sendMessage(),
-                  ),
-                ),
-                _isSending
-                    ? const SizedBox(
-                        width: 24,
-                        height: 24,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : IconButton(
-                        icon:
-                            const Icon(Icons.send, color: Colors.tealAccent),
-                        onPressed: _sendMessage,
+          SafeArea(
+            top: false,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              color: const Color(0xFF1E1E1E),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _msgController,
+                      minLines: 1,
+                      maxLines: 4,
+                      decoration: InputDecoration(
+                        hintText: 'Message $_activePeerLabel...',
+                        border: InputBorder.none,
                       ),
-              ],
+                      onSubmitted: (_) => _sendMessage(),
+                    ),
+                  ),
+                  _isSending
+                      ? const SizedBox(
+                          width: 24,
+                          height: 24,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : IconButton(
+                          icon:
+                              const Icon(Icons.send, color: Colors.tealAccent),
+                          onPressed: _sendMessage,
+                        ),
+                ],
+              ),
             ),
           ),
         ],

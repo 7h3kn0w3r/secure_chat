@@ -3,6 +3,7 @@ package chat.secure.messenger
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Base64
+import chat.secure.storage.journal.CryptoPrimitives
 import chat.secure.storage.journal.RecordType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +25,53 @@ class MessengerBridgeImpl(private val context: Context) : MessengerNativeApi {
     companion object {
         private const val PREFS_NAME = "secure_chat_prefs"
         private const val PREF_SERVER_URL = "server_url"
+
+        /**
+         * Ensures a verified peer public key is registered on [adapter] before encrypting
+         * to a non-self recipient. Returns null on success, or a clear errorClass on failure.
+         */
+        internal fun ensureVerifiedPeerKey(
+            adapter: SignalProtocolAdapter,
+            targetFp: String,
+            ownFp: String,
+            fetchPrekey: (String) -> DirectTransport.HttpResponse,
+            parseIdentityKey: (String) -> String?,
+            decodeBase64: (String) -> ByteArray
+        ): String? {
+            if (targetFp == ownFp || adapter.hasPeerPublicKey(targetFp)) return null
+
+            val pkResp = try {
+                fetchPrekey(targetFp)
+            } catch (_: Exception) {
+                return "PeerKeyFetchFailed"
+            }
+            if (pkResp.statusCode !in 200..299 || pkResp.body.isBlank()) {
+                return "PeerKeyFetchFailed"
+            }
+
+            val b64 = try {
+                parseIdentityKey(pkResp.body)
+            } catch (_: Exception) {
+                return "PeerKeyInvalid"
+            }
+            if (b64.isNullOrBlank()) return "PeerKeyNotFound"
+
+            val pkBytes = try {
+                decodeBase64(b64)
+            } catch (_: Exception) {
+                return "PeerKeyInvalid"
+            }
+            if (pkBytes.size != 32) return "PeerKeyInvalid"
+
+            return try {
+                adapter.registerPeerPublicKey(targetFp, pkBytes)
+                null
+            } catch (_: IllegalArgumentException) {
+                "PeerKeyFingerprintMismatch"
+            } finally {
+                CryptoPrimitives.zeroize(pkBytes)
+            }
+        }
     }
 
     private val prefs: SharedPreferences by lazy {
@@ -321,27 +369,38 @@ class MessengerBridgeImpl(private val context: Context) : MessengerNativeApi {
                     recipientFingerprint.trim()
                 }
 
-                if (targetFp != ownFp && !adapter.hasPeerPublicKey(targetFp)) {
-                    runCatching {
-                        val pkResp = transport.request("/api/v1/prekeys?identity=$targetFp", "GET")
-                        if (pkResp.statusCode in 200..299 && pkResp.body.isNotBlank()) {
-                            val obj = JSONObject(pkResp.body)
-                            val b64 = obj.optString("identity_key", "")
-                            if (b64.isNotBlank()) {
-                                val pkBytes = Base64.decode(b64, Base64.NO_WRAP)
-                                if (pkBytes.size == 32) {
-                                    adapter.registerPeerPublicKey(targetFp, pkBytes)
-                                }
-                            }
-                        }
+                val peerKeyErr = ensureVerifiedPeerKey(
+                    adapter = adapter,
+                    targetFp = targetFp,
+                    ownFp = ownFp,
+                    fetchPrekey = { fp ->
+                        transport.request("/api/v1/prekeys?identity=$fp", "GET")
+                    },
+                    parseIdentityKey = { body ->
+                        JSONObject(body).optString("identity_key", "")
+                    },
+                    decodeBase64 = { b64 ->
+                        Base64.decode(b64, Base64.NO_WRAP)
                     }
+                )
+                if (peerKeyErr != null || !adapter.hasPeerPublicKey(targetFp)) {
+                    return@launch callback(Result.success(
+                        SendResult(
+                            success = false,
+                            relayed = false,
+                            errorClass = peerKeyErr ?: "PeerKeyUnavailable"
+                        )
+                    ))
                 }
 
                 val nowMs = System.currentTimeMillis()
                 val msgId = "msg-$nowMs-${UUID.randomUUID().toString().take(8)}"
                 val plaintextBytes = messageText.toByteArray(Charsets.UTF_8)
-
-                val envelope = adapter.encryptMessage(targetFp, plaintextBytes)
+                val envelope = try {
+                    adapter.encryptMessage(targetFp, plaintextBytes)
+                } finally {
+                    CryptoPrimitives.zeroize(plaintextBytes)
+                }
 
                 val journalRecordJson = JSONObject().apply {
                     put("id", msgId)
@@ -352,7 +411,11 @@ class MessengerBridgeImpl(private val context: Context) : MessengerNativeApi {
                     put("out", true)
                 }.toString().toByteArray(Charsets.UTF_8)
 
-                engine.appendRecord(RecordType.DATA, journalRecordJson)
+                try {
+                    engine.appendRecord(RecordType.DATA, journalRecordJson)
+                } finally {
+                    CryptoPrimitives.zeroize(journalRecordJson)
+                }
 
                 val packedCiphertext = envelope.ephemeralPubKey + envelope.ciphertext
                 val payload = JSONObject().apply {
@@ -396,7 +459,11 @@ class MessengerBridgeImpl(private val context: Context) : MessengerNativeApi {
         scope.launch {
             try {
                 val list = engine.readAllRecords().mapIndexed { idx, bytes ->
-                    parseJournalDisplayMessage(idx, String(bytes, Charsets.UTF_8), contactFingerprint)
+                    try {
+                        parseJournalDisplayMessage(idx, String(bytes, Charsets.UTF_8), contactFingerprint)
+                    } finally {
+                        CryptoPrimitives.zeroize(bytes)
+                    }
                 }
                 callback(Result.success(list))
             } catch (e: Exception) {
@@ -450,7 +517,11 @@ class MessengerBridgeImpl(private val context: Context) : MessengerNativeApi {
                     )
 
                     val plaintext = runCatching { adapter.decryptMessage(env) }.getOrNull() ?: continue
-                    val text = String(plaintext, Charsets.UTF_8)
+                    val text = try {
+                        String(plaintext, Charsets.UTF_8)
+                    } finally {
+                        CryptoPrimitives.zeroize(plaintext)
+                    }
 
                     val journalRecordJson = JSONObject().apply {
                         put("id", id)
@@ -461,7 +532,11 @@ class MessengerBridgeImpl(private val context: Context) : MessengerNativeApi {
                         put("out", false)
                     }.toString().toByteArray(Charsets.UTF_8)
 
-                    engine.appendRecord(RecordType.DATA, journalRecordJson)
+                    try {
+                        engine.appendRecord(RecordType.DATA, journalRecordJson)
+                    } finally {
+                        CryptoPrimitives.zeroize(journalRecordJson)
+                    }
                     seenIncomingIds.add(id)
                     newMessages.add(DisplayMessage(
                         messageId = id,
@@ -489,11 +564,15 @@ class MessengerBridgeImpl(private val context: Context) : MessengerNativeApi {
         seenIncomingIds.clear()
         runCatching {
             engine.readAllRecords().forEach { bytes ->
-                val obj = runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull()
-                    ?: return@forEach
-                val id = obj.optString("id", "")
-                if (id.isNotEmpty() && !obj.optBoolean("out", true)) {
-                    seenIncomingIds.add(id)
+                try {
+                    val obj = runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull()
+                        ?: return@forEach
+                    val id = obj.optString("id", "")
+                    if (id.isNotEmpty() && !obj.optBoolean("out", true)) {
+                        seenIncomingIds.add(id)
+                    }
+                } finally {
+                    CryptoPrimitives.zeroize(bytes)
                 }
             }
         }

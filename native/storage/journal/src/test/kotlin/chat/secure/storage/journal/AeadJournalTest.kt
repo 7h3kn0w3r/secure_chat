@@ -206,6 +206,7 @@ class AeadJournalTest {
         }
         // Used region: real journal with structured payloads, then shredded.
         val (j, mk) = newJournal("used.journal")
+        val originalMasterKey = mk.copyOf()
         repeat(20) { j.append(RecordType.DATA, payloadOf(1024, it)) }
         j.cryptoShred()
 
@@ -219,13 +220,16 @@ class AeadJournalTest {
         val zShredded = chiSquareZ(sample(j.fileOf()))
         assertTrue("never-used not uniform: z=$zNever", Math.abs(zNever) < 4.0)
         assertTrue("shredded not uniform: z=$zShredded", Math.abs(zShredded) < 4.0)
-        // Old key can no longer open the shredded journal.
+        // The exact original key (not an unrelated random key) can no longer open the shredded journal.
         try {
-            val reopened = AeadJournal.openExisting(j.fileOf(), mk)
+            val reopened = AeadJournal.openExisting(j.fileOf(), originalMasterKey)
             journals.add(reopened)
-            fail("shredded journal must not open")
+            fail("shredded journal must not open with its original master key")
         } catch (e: JournalOpenException) {
             // expected — and indistinguishable from "no journal at all"
+        } finally {
+            CryptoPrimitives.zeroize(originalMasterKey)
+            CryptoPrimitives.zeroize(mk)
         }
     }
 
@@ -446,6 +450,14 @@ class AeadJournalTest {
             AeadJournal.openExisting(f, wrongKey)
             fail("wrong key must not open journal")
         } catch (_: JournalOpenException) { /* expected */ }
+    }
+
+    @Test
+    fun zeroize_charArrayClearsAndHandlesNull() {
+        CryptoPrimitives.zeroize(null as CharArray?)
+        val chars = "super-secret-passphrase".toCharArray()
+        CryptoPrimitives.zeroize(chars)
+        assertTrue("All chars must be zeroed", chars.all { it == '\u0000' })
     }
 
     companion object {

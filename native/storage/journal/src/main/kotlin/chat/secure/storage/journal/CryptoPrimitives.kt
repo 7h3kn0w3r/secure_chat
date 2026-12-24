@@ -1,6 +1,5 @@
 package chat.secure.storage.journal
 
-import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -20,30 +19,51 @@ object CryptoPrimitives {
 
     fun randomBytes(n: Int): ByteArray = ByteArray(n).also { secureRandom.nextBytes(it) }
 
+    /** Fill an existing caller-owned buffer without allocating another random array. */
+    fun fillRandomBytes(destination: ByteArray) {
+        secureRandom.nextBytes(destination)
+    }
+
     fun sha256(data: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(data)
 
-    /** RFC 5869 HKDF with HMAC-SHA256. */
+    /** RFC 5869 HKDF with HMAC-SHA256 and explicit cleanup of intermediate buffers. */
     fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray {
         require(length in 1..255 * 32) { "invalid hkdf length $length" }
         val mac = Mac.getInstance("HmacSHA256")
         val actualSalt = if (salt.isEmpty()) ByteArray(32) else salt
-        mac.init(SecretKeySpec(actualSalt, "HmacSHA256"))
-        val prk = mac.doFinal(ikm)
-
-        mac.init(SecretKeySpec(prk, "HmacSHA256"))
-        val out = ByteArrayOutputStream()
+        var prk: ByteArray? = null
         var t = ByteArray(0)
-        var counter = 1
-        while (out.size() < length) {
-            mac.reset()
-            mac.update(t)
-            mac.update(info)
-            mac.update(counter.toByte())
-            t = mac.doFinal()
-            out.write(t)
-            counter++
+        val result = ByteArray(length)
+        try {
+            mac.init(SecretKeySpec(actualSalt, "HmacSHA256"))
+            val pseudoRandomKey = mac.doFinal(ikm)
+            prk = pseudoRandomKey
+            mac.init(SecretKeySpec(pseudoRandomKey, "HmacSHA256"))
+
+            var offset = 0
+            var counter = 1
+            while (offset < length) {
+                mac.reset()
+                mac.update(t)
+                mac.update(info)
+                mac.update(counter.toByte())
+                val next = mac.doFinal()
+                zeroize(t)
+                t = next
+                val count = minOf(t.size, length - offset)
+                t.copyInto(result, offset, 0, count)
+                offset += count
+                counter++
+            }
+            return result
+        } catch (e: Exception) {
+            zeroize(result)
+            throw e
+        } finally {
+            zeroize(prk)
+            zeroize(t)
+            if (salt.isEmpty()) zeroize(actualSalt)
         }
-        return out.toByteArray().copyOf(length)
     }
 
     /** AES-256-GCM seal; returns ciphertext || tag (16 bytes). */
@@ -66,12 +86,17 @@ object CryptoPrimitives {
         MessageDigest.isEqual(a, b)
 
     /**
-     * Best-effort in-memory wipe. JVM GC makes strong guarantees impossible;
-     * we never hold key material in immutable Strings and we wipe every
-     * reference we control. Honest limitation, documented in ADR-004.
+     * Best-effort wipe for mutable byte buffers owned by this application.
+     * JVM/JCA internals, immutable Strings, provider-owned key copies, and
+     * garbage-collected runtime copies cannot be guaranteed to be erased.
      */
     fun zeroize(arr: ByteArray?) {
         if (arr != null) arr.fill(0)
+    }
+
+    /** Best-effort wipe for mutable char buffers owned by this application. */
+    fun zeroize(arr: CharArray?) {
+        if (arr != null) arr.fill('\u0000')
     }
 
     private fun aesKey(key: ByteArray): SecretKey {

@@ -1,65 +1,82 @@
 package chat.secure.messenger
 
 import chat.secure.storage.journal.CryptoPrimitives
-import org.bouncycastle.crypto.agreement.X25519Agreement
-import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
-import org.bouncycastle.crypto.params.X25519PublicKeyParameters
+import org.bouncycastle.math.ec.rfc7748.X25519
 import java.security.SecureRandom
 
 /**
- * SignalProtocolAdapter — Standard X25519 ECDH + HKDF-SHA256 + AES-256-GCM E2EE adapter.
+ * SignalProtocolAdapter — X25519 + HKDF-SHA256 + AES-256-GCM E2EE adapter.
  *
- * Uses BouncyCastle 1.87 audited primitives exclusively (zero custom crypto):
- * 1. Deterministic X25519 identity keypair derived from the layer's sealed seed via HKDF-SHA256.
- *    Each vault layer (Primary Layer A vs Decoy Layer B) holds an independent seed -> distinct identity.
- * 2. Per-message ephemeral X25519 key agreement for forward secrecy.
- * 3. AES-256-GCM authenticated encryption bound to sender, recipient, and sequence via AAD.
- * 4. Private key material never crosses the Dart / UI boundary (ADR-001).
+ * Private X25519 material is held in a caller-owned byte array so this class
+ * can best-effort zeroize it on lock/shred. Bouncy Castle's
+ * X25519PrivateKeyParameters is immutable and does not expose destroy(), so
+ * retaining that object would leave an unzeroizable private-key copy.
  */
-class SignalProtocolAdapter(
-    identitySeed: ByteArray
-) {
-    private val privateKeyParams: X25519PrivateKeyParameters
-    private val publicKeyParams: X25519PublicKeyParameters
+class SignalProtocolAdapter(identitySeed: ByteArray) {
+    private val privateKeyBytes: ByteArray
     private val publicKeyBytes: ByteArray
     private val ownFingerprint: String
     private val peerPublicKeys = mutableMapOf<String, ByteArray>()
     private var nextSeq: Long = 1
+    private var destroyed: Boolean = false
 
     init {
-        require(identitySeed.size == 32) { "Identity seed must be 32 bytes" }
-        val privBytes = CryptoPrimitives.hkdfSha256(
+        require(identitySeed.size == X25519.SCALAR_SIZE) { "Identity seed must be 32 bytes" }
+        val derived = CryptoPrimitives.hkdfSha256(
             identitySeed,
             ByteArray(0),
             "sc-e2ee/identity-x25519/v1".toByteArray(Charsets.UTF_8),
-            32
+            X25519.SCALAR_SIZE
         )
-        privateKeyParams = X25519PrivateKeyParameters(privBytes, 0)
-        CryptoPrimitives.zeroize(privBytes)
-        publicKeyParams = privateKeyParams.generatePublicKey()
-        publicKeyBytes = publicKeyParams.encoded
-        ownFingerprint = CryptoPrimitives.sha256(publicKeyBytes)
-            .joinToString("") { "%02x".format(it) }
-        // Always register self so loopback / note-to-self messages work directly.
-        peerPublicKeys[ownFingerprint] = publicKeyBytes
+        try {
+            X25519.clampPrivateKey(derived)
+            val pub = ByteArray(X25519.POINT_SIZE)
+            X25519.generatePublicKey(derived, 0, pub, 0)
+            privateKeyBytes = derived
+            publicKeyBytes = pub
+            ownFingerprint = CryptoPrimitives.sha256(pub)
+                .joinToString("") { "%02x".format(it) }
+            peerPublicKeys[ownFingerprint] = pub.copyOf()
+        } catch (t: Throwable) {
+            CryptoPrimitives.zeroize(derived)
+            throw t
+        }
     }
 
+    @Synchronized
     fun getPublicIdentityFingerprint(): String = ownFingerprint
 
-    fun getPublicKeyBytes(): ByteArray = publicKeyBytes.copyOf()
-
-    fun registerPeerPublicKey(fingerprint: String, pubKeyBytes: ByteArray) {
-        require(pubKeyBytes.size == 32) { "X25519 public key must be 32 bytes" }
-        peerPublicKeys[fingerprint] = pubKeyBytes.copyOf()
+    @Synchronized
+    fun getPublicKeyBytes(): ByteArray {
+        checkNotDestroyed()
+        return publicKeyBytes.copyOf()
     }
 
-    fun hasPeerPublicKey(fingerprint: String): Boolean = peerPublicKeys.containsKey(fingerprint)
+    @Synchronized
+    fun registerPeerPublicKey(fingerprint: String, pubKeyBytes: ByteArray) {
+        checkNotDestroyed()
+        require(pubKeyBytes.size == X25519.POINT_SIZE) { "X25519 public key must be 32 bytes" }
+        val actualFingerprint = CryptoPrimitives.sha256(pubKeyBytes)
+            .joinToString("") { "%02x".format(it) }
+        require(actualFingerprint == fingerprint) {
+            "Peer public key SHA-256 does not match requested fingerprint"
+        }
+        peerPublicKeys[actualFingerprint] = pubKeyBytes.copyOf()
+    }
+
+    @Synchronized
+    fun hasPeerPublicKey(fingerprint: String): Boolean {
+        checkNotDestroyed()
+        return peerPublicKeys.containsKey(fingerprint)
+    }
 
     /** Compute standard numeric safety number between two public identities. */
+    @Synchronized
     fun computeSafetyNumber(peerPublicKey: ByteArray): String {
-        val (first, second) = if (ownFingerprint <= CryptoPrimitives.sha256(peerPublicKey)
-                .joinToString("") { "%02x".format(it) }
-        ) {
+        checkNotDestroyed()
+        val peerFingerprint = CryptoPrimitives.sha256(peerPublicKey)
+            .joinToString("") { "%02x".format(it) }
+        val (first, second) = if (ownFingerprint <= peerFingerprint) {
             publicKeyBytes to peerPublicKey
         } else {
             peerPublicKey to publicKeyBytes
@@ -69,69 +86,110 @@ class SignalProtocolAdapter(
     }
 
     /**
-     * Encrypt an outgoing message using fresh ephemeral X25519 + HKDF-SHA256 + AES-256-GCM.
-     * Falls back to own public key if no peer key was fetched (local vault-only mode),
-     * tagging the recipient cleanly in the envelope.
+     * Encrypt with a fresh ephemeral X25519 key, HKDF-SHA256, and AES-256-GCM.
+     * Refuses to encrypt unless a verified public key is registered for the recipient.
      */
+    @Synchronized
     fun encryptMessage(recipientFingerprint: String, plaintext: ByteArray): EncryptedEnvelope {
-        val targetPubBytes = peerPublicKeys[recipientFingerprint] ?: publicKeyBytes
-        val targetPub = X25519PublicKeyParameters(targetPubBytes, 0)
+        checkNotDestroyed()
+        val targetPubBytes = peerPublicKeys[recipientFingerprint]
+            ?: throw IllegalStateException("Verified peer public key unavailable")
+        val ephemeralPrivate = ByteArray(X25519.SCALAR_SIZE)
+        val ephemeralPublic = ByteArray(X25519.POINT_SIZE)
+        val sharedSecret = ByteArray(X25519.POINT_SIZE)
+        var messageKey: ByteArray? = null
+        try {
+            X25519.generatePrivateKey(SecureRandom(), ephemeralPrivate)
+            X25519.generatePublicKey(ephemeralPrivate, 0, ephemeralPublic, 0)
+            check(
+                X25519.calculateAgreement(
+                    ephemeralPrivate, 0, targetPubBytes, 0, sharedSecret, 0
+                )
+            ) { "Invalid X25519 peer public key" }
 
-        val ephPriv = X25519PrivateKeyParameters(SecureRandom())
-        val ephPubBytes = ephPriv.generatePublicKey().encoded
+            val derivedKey = CryptoPrimitives.hkdfSha256(
+                sharedSecret,
+                ephemeralPublic,
+                "sc-e2ee/msg/v1".toByteArray(Charsets.UTF_8),
+                32
+            )
+            messageKey = derivedKey
+            val seq = nextSeq++
+            val nonce = CryptoPrimitives.randomBytes(12)
+            val aad = "$ownFingerprint:$recipientFingerprint:$seq".toByteArray(Charsets.UTF_8)
+            val ciphertext = try {
+                CryptoPrimitives.aesGcmSeal(derivedKey, nonce, plaintext, aad)
+            } finally {
+                CryptoPrimitives.zeroize(aad)
+            }
 
-        val agreement = X25519Agreement()
-        agreement.init(ephPriv)
-        val sharedSecret = ByteArray(agreement.agreementSize)
-        agreement.calculateAgreement(targetPub, sharedSecret, 0)
-
-        val msgKey = CryptoPrimitives.hkdfSha256(
-            sharedSecret,
-            ephPubBytes,
-            "sc-e2ee/msg/v1".toByteArray(Charsets.UTF_8),
-            32
-        )
-        CryptoPrimitives.zeroize(sharedSecret)
-
-        val seq = nextSeq++
-        val nonce = CryptoPrimitives.randomBytes(12)
-        val aad = "$ownFingerprint:$recipientFingerprint:$seq".toByteArray(Charsets.UTF_8)
-        val ciphertext = CryptoPrimitives.aesGcmSeal(msgKey, nonce, plaintext, aad)
-        CryptoPrimitives.zeroize(msgKey)
-
-        return EncryptedEnvelope(
-            senderFingerprint = ownFingerprint,
-            recipientFingerprint = recipientFingerprint,
-            sequence = seq,
-            ephemeralPubKey = ephPubBytes,
-            nonce = nonce,
-            ciphertext = ciphertext
-        )
+            return EncryptedEnvelope(
+                senderFingerprint = ownFingerprint,
+                recipientFingerprint = recipientFingerprint,
+                sequence = seq,
+                ephemeralPubKey = ephemeralPublic.copyOf(),
+                nonce = nonce,
+                ciphertext = ciphertext
+            )
+        } finally {
+            CryptoPrimitives.zeroize(ephemeralPrivate)
+            CryptoPrimitives.zeroize(sharedSecret)
+            CryptoPrimitives.zeroize(messageKey)
+        }
     }
 
-    /** Decrypt an incoming message envelope using our private X25519 identity key. */
+    /** Decrypt an incoming envelope using this layer's private X25519 identity. */
+    @Synchronized
     fun decryptMessage(envelope: EncryptedEnvelope): ByteArray {
-        val ephPub = X25519PublicKeyParameters(envelope.ephemeralPubKey, 0)
-        val agreement = X25519Agreement()
-        agreement.init(privateKeyParams)
-        val sharedSecret = ByteArray(agreement.agreementSize)
-        agreement.calculateAgreement(ephPub, sharedSecret, 0)
-
-        val msgKey = CryptoPrimitives.hkdfSha256(
-            sharedSecret,
-            envelope.ephemeralPubKey,
-            "sc-e2ee/msg/v1".toByteArray(Charsets.UTF_8),
-            32
-        )
-        CryptoPrimitives.zeroize(sharedSecret)
-
-        val aad = "${envelope.senderFingerprint}:${envelope.recipientFingerprint}:${envelope.sequence}"
-            .toByteArray(Charsets.UTF_8)
-        return try {
-            CryptoPrimitives.aesGcmOpen(msgKey, envelope.nonce, envelope.ciphertext, aad)
-        } finally {
-            CryptoPrimitives.zeroize(msgKey)
+        checkNotDestroyed()
+        require(envelope.ephemeralPubKey.size == X25519.POINT_SIZE) {
+            "X25519 ephemeral public key must be 32 bytes"
         }
+        val sharedSecret = ByteArray(X25519.POINT_SIZE)
+        var messageKey: ByteArray? = null
+        try {
+            check(
+                X25519.calculateAgreement(
+                    privateKeyBytes, 0, envelope.ephemeralPubKey, 0, sharedSecret, 0
+                )
+            ) { "Invalid X25519 ephemeral public key" }
+
+            val derivedKey = CryptoPrimitives.hkdfSha256(
+                sharedSecret,
+                envelope.ephemeralPubKey,
+                "sc-e2ee/msg/v1".toByteArray(Charsets.UTF_8),
+                32
+            )
+            messageKey = derivedKey
+            val aad = "${envelope.senderFingerprint}:${envelope.recipientFingerprint}:${envelope.sequence}"
+                .toByteArray(Charsets.UTF_8)
+            return try {
+                CryptoPrimitives.aesGcmOpen(derivedKey, envelope.nonce, envelope.ciphertext, aad)
+            } finally {
+                CryptoPrimitives.zeroize(aad)
+            }
+        } finally {
+            CryptoPrimitives.zeroize(sharedSecret)
+            CryptoPrimitives.zeroize(messageKey)
+        }
+    }
+
+    /**
+     * Best-effort destruction on lock, application shutdown, or vault shred.
+     * The JVM may retain prior copies until collection; this clears the
+     * application-owned private scalar and cached public-key buffers.
+     */
+    @Synchronized
+    fun destroy() {
+        if (destroyed) return
+        CryptoPrimitives.zeroize(privateKeyBytes)
+        peerPublicKeys.values.forEach(CryptoPrimitives::zeroize)
+        peerPublicKeys.clear()
+        destroyed = true
+    }
+
+    private fun checkNotDestroyed() {
+        check(!destroyed) { "Identity key has been destroyed" }
     }
 }
 
