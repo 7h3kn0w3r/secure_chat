@@ -4,6 +4,8 @@ import chat.secure.storage.journal.AeadJournal
 import chat.secure.storage.journal.CryptoPrimitives
 import chat.secure.storage.journal.JournalOpenException
 import chat.secure.storage.journal.RecordType
+import chat.secure.storage.journal.VaultHeader
+import java.io.RandomAccessFile
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -111,6 +113,42 @@ class DualPasswordAndCryptoTest {
         assertTrue(setup is DualVaultEngine.UnlockOutcome.Unlocked && setup.slotIndex == 0)
         val fpA = engine.activeIdentityFingerprint()!!
         engine.appendRecord(RecordType.DATA, "REAL SECRET IN LAYER A".toByteArray())
+
+        // Capture the actual Layer A journal key from its authenticated wrapped bundle.
+        // The same key must not reopen journal_0.bin after the critical wipe.
+        val headerUnlock = VaultHeader.tryUnlock(
+            engine.vaultFile,
+            "pass-A-real".toCharArray(),
+            1024,
+            1
+        ) as VaultHeader.UnlockResult.Dataset
+        val slotMk = headerUnlock.masterKey
+        val wrappedBundle = ByteArray(DualVaultEngine.BUNDLE_BLOB_SIZE)
+        val originalJournalKey: ByteArray
+        try {
+            RandomAccessFile(engine.vaultFile, "r").use { raf ->
+                raf.seek(DualVaultEngine.WRAP_BASE_OFFSET)
+                raf.readFully(wrappedBundle)
+            }
+            val wrapNonce = wrappedBundle.copyOfRange(0, 12)
+            val wrappedCiphertext = wrappedBundle.copyOfRange(12, wrappedBundle.size)
+            val unwrapped = try {
+                CryptoPrimitives.aesGcmOpen(
+                    slotMk,
+                    wrapNonce,
+                    wrappedCiphertext,
+                    "slot0-bundle/v1".toByteArray(Charsets.UTF_8)
+                )
+            } finally {
+                CryptoPrimitives.zeroize(wrapNonce)
+                CryptoPrimitives.zeroize(wrappedCiphertext)
+            }
+            originalJournalKey = unwrapped.copyOfRange(0, DualVaultEngine.KEY_BYTES)
+            CryptoPrimitives.zeroize(unwrapped)
+        } finally {
+            CryptoPrimitives.zeroize(slotMk)
+            CryptoPrimitives.zeroize(wrappedBundle)
+        }
         engine.lockVault()
 
         // 1. Typo (wrong password) does NOT wipe A when wipeOnWrongEnabled=false
@@ -147,11 +185,13 @@ class DualPasswordAndCryptoTest {
         )
         var journalAThrew = false
         try {
-            AeadJournal.openExisting(engine.journalFile(0), CryptoPrimitives.randomBytes(32))
+            AeadJournal.openExisting(engine.journalFile(0), originalJournalKey)
         } catch (_: JournalOpenException) {
             journalAThrew = true
+        } finally {
+            CryptoPrimitives.zeroize(originalJournalKey)
         }
-        assertTrue(journalAThrew)
+        assertTrue("The original Layer A journal key must no longer open the wiped journal", journalAThrew)
 
         // 6. BOTH Password B and Password C STILL open Layer B with all fake data intact!
         val resBAfter = engine.unlockVault("pass-B-fake-normal") as DualVaultEngine.UnlockOutcome.Unlocked
