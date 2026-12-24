@@ -177,7 +177,7 @@ class _UnlockScreenState extends State<UnlockScreen> {
         _errorText = 'Unlock error: ${e.runtimeType}';
       });
     } finally {
-      _unlockCtrl.clear();
+      if (mounted) _unlockCtrl.clear();
     }
   }
 
