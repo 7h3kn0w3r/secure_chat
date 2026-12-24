@@ -514,13 +514,32 @@ class DualVaultEngine(
             signalAdapter?.let { adapter -> runCatching { adapter.destroy() } }
             signalAdapter = null
         }
+
+        // Attempt every independent storage target even when one write fails.
+        // Report incomplete wipe only after all remaining targets were attempted.
+        var failure: Throwable? = null
+        fun attempt(action: () -> Unit) {
+            try {
+                action()
+            } catch (t: Throwable) {
+                if (failure == null) failure = t else failure?.addSuppressed(t)
+            }
+        }
+
         if (vaultFile.exists()) {
-            VaultHeader.shredSlot(vaultFile, slot)
-            overwriteRandomVaultRegion(WRAP_BASE_OFFSET + slot * WRAP_STRIDE, BUNDLE_BLOB_SIZE)
+            attempt { VaultHeader.shredSlot(vaultFile, slot) }
+            attempt {
+                overwriteRandomVaultRegion(
+                    WRAP_BASE_OFFSET + slot * WRAP_STRIDE,
+                    BUNDLE_BLOB_SIZE
+                )
+            }
         }
         val jf = journalFile(slot)
         val wipeLen = maxOf(if (jf.exists()) jf.length() else 0L, DUMMY_JOURNAL_SIZE)
-        fillWithCsprng(jf, wipeLen)
+        attempt { fillWithCsprng(jf, wipeLen) }
+
+        failure?.let { throw IllegalStateException("Layer $slot crypto-shred was incomplete", it) }
     }
 
     /** Returns raw 64-byte bundle [journalMk || identitySeed]; caller MUST zeroize! */
