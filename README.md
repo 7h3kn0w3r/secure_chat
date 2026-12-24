@@ -9,10 +9,17 @@ Privacy-first, end-to-end encrypted Android messenger built with a strict **Flut
 - **3-Password Hidden Vault (`DualVaultEngine.kt` + `VaultHeader.kt` + `AeadJournal.kt`):**
   1. **Password 1 (Layer A — Primary):** Unlocks real chats (`journal_0.bin`) and real X25519 identity.
   2. **Password 2 (Layer B — Normal Fake):** Unlocks fake cover chats (`journal_1.bin`) and decoy X25519 identity **without** erasing Layer A.
-  3. **Password 3 (Critical / Panic):** Unlocks the **same Layer B** fake chats while **immediately and permanently crypto-shredding Layer A** (overwriting Slot 0, wrapped key bundle, and `journal_0.bin` with OS CSPRNG bytes).
-- **End-to-End Encryption (`SignalProtocolAdapter.kt`):** Ephemeral X25519 ECDH + HKDF-SHA256 + AES-256-GCM via BouncyCastle `1.87`. Each layer maintains a completely independent cryptographic identity.
+  3. **Password 3 (Critical / Panic):** Unlocks the **same Layer B** fake chats while attempting to crypto-shred Layer A (overwriting Slot 0, its wrapped key bundle, and `journal_0.bin` with CSPRNG bytes).
+- **End-to-End Encryption (`SignalProtocolAdapter.kt`):** Sender-ephemeral X25519 ECDH + HKDF-SHA256 + AES-256-GCM via BouncyCastle `1.87`. Each layer maintains an independent cryptographic identity.
 - **Direct LAN Relay & Friends Directory (`DirectTransport.kt` + `backend/`):** Connects directly over Wi-Fi/LAN (`http://192.168.1.7:8080` default) or USB `adb reverse` (`127.0.0.1:8080`) with live `/api/v1/peers` discovery.
 - **ADR-001 UI Isolation & `FLAG_SECURE`:** Dart receives only display strings and public fingerprints; screenshots/screen-recording blocked in `MainActivity.kt`.
+
+## Security Limitations
+
+- The current message key agreement uses a fresh sender-side ephemeral X25519 key with the recipient's **static identity public key**. There is no Double Ratchet or equivalent ratchet, so this design does **not** provide forward secrecy: later compromise of the recipient's long-term private identity key may expose previously recorded messages addressed to that identity. Do not describe this implementation as the Signal Protocol or as forward-secret.
+- File overwrite and key zeroization are best-effort. Flash translation layers, wear levelling, snapshots, filesystem behavior, backups, and copies outside the app's private files can retain historical data. A successful overwrite is not proof of physical erasure.
+- Kotlin/JVM and Dart immutable strings, runtime copies, and garbage-collected objects cannot be reliably zeroized by application code. Explicit cleanup only covers mutable buffers and references owned by this app.
+- No independent third-party security audit has been completed.
 
 ## Quick Start
 
