@@ -84,19 +84,30 @@ object VaultHeader {
         val masterKey = CryptoPrimitives.randomBytes(32)
         val kek = argon2id(passphrase, salt, memoryKib, iterations)
         val aad = MAGIC + Be.u16(slotIndex) + Be.u16(VERSION)
-        val sealed = CryptoPrimitives.aesGcmSeal(kek, nonce, masterKey, aad)
-        CryptoPrimitives.zeroize(kek)
+        val sealed = try {
+            CryptoPrimitives.aesGcmSeal(kek, nonce, masterKey, aad)
+        } finally {
+            CryptoPrimitives.zeroize(kek)
+            CryptoPrimitives.zeroize(aad)
+        }
 
         val slot = ByteArray(SLOT_SIZE)
         salt.copyInto(slot, 0)
         nonce.copyInto(slot, 16)
         sealed.copyInto(slot, 28)
-        RandomAccessFile(path, "rw").use { raf ->
-            raf.seek(slotOffset(slotIndex).toLong())
-            raf.write(slot)
-            raf.fd.sync()
+        try {
+            RandomAccessFile(path, "rw").use { raf ->
+                raf.seek(slotOffset(slotIndex).toLong())
+                raf.write(slot)
+                raf.fd.sync()
+            }
+            return masterKey
+        } catch (t: Throwable) {
+            CryptoPrimitives.zeroize(masterKey)
+            throw t
+        } finally {
+            CryptoPrimitives.zeroize(sealed)
         }
-        return masterKey
     }
 
     sealed class UnlockResult {
