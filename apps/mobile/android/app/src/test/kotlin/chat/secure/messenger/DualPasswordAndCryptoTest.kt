@@ -85,6 +85,19 @@ class DualPasswordAndCryptoTest {
     }
 
     @Test
+    fun `destroyed adapter refuses further crypto operations`() {
+        val adapter = SignalProtocolAdapter(CryptoPrimitives.randomBytes(32))
+        adapter.destroy()
+        try {
+            adapter.encryptMessage(adapter.getPublicIdentityFingerprint(), ByteArray(1))
+            fail("destroyed identity must not encrypt")
+        } catch (_: IllegalStateException) {
+            // expected
+        }
+        adapter.destroy()
+    }
+
+    @Test
     fun `three passwords - B preserves A, wrong typo preserves A, critical C opens B and permanently shreds A`() {
         val engine = newEngine("three-passwords")
 
