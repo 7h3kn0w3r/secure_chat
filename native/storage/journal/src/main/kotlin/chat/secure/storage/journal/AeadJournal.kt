@@ -74,16 +74,27 @@ class AeadJournal private constructor(
                 throw IllegalStateException("refusing to create over non-empty file: $path")
             }
             val mk = CryptoPrimitives.randomBytes(32)
-            writeHeader(path, mk, regionId)
-            val j = AeadJournal(path, mk.copyOf(), regionId)
-            return CreateResult(j, mk)
+            try {
+                writeHeader(path, mk, regionId)
+                val j = AeadJournal(path, mk.copyOf(), regionId.copyOf())
+                return CreateResult(j, mk)
+            } catch (t: Throwable) {
+                CryptoPrimitives.zeroize(mk)
+                throw t
+            }
         }
 
         /** Open an existing journal with a MasterKey unwrapped from a vault slot. */
         fun openExisting(path: File, masterKey: ByteArray): AeadJournal {
-            val j = AeadJournal(path, masterKey.copyOf(), readAndVerifyRegionId(path, masterKey))
-            j.rescanAfterOpen()
-            return j
+            val regionId = readAndVerifyRegionId(path, masterKey)
+            val j = AeadJournal(path, masterKey.copyOf(), regionId)
+            try {
+                j.rescanAfterOpen()
+                return j
+            } catch (t: Throwable) {
+                j.close()
+                throw t
+            }
         }
 
         // ---- header -----------------------------------------------------
@@ -104,10 +115,16 @@ class AeadJournal private constructor(
             regionId.copyInto(head, 8)
             Be.u32(BLOCK_SIZE).copyInto(head, 24)
             Be.u32(0).copyInto(head, 28) // flags
-            val tag = CryptoPrimitives.aesGcmSeal(
-                headerKey(mk, regionId), headerNonce(mk, regionId), ByteArray(0),
-                "sc-journal/header/v1".toByteArray() + head,
-            ) // 16-byte tag (empty plaintext, head authenticated as AAD per design Section 3)
+            val hk = headerKey(mk, regionId)
+            val hn = headerNonce(mk, regionId)
+            val aad = "sc-journal/header/v1".toByteArray() + head
+            val tag = try {
+                CryptoPrimitives.aesGcmSeal(hk, hn, ByteArray(0), aad)
+            } finally {
+                CryptoPrimitives.zeroize(hk)
+                CryptoPrimitives.zeroize(hn)
+                CryptoPrimitives.zeroize(aad)
+            }
             val reserved = CryptoPrimitives.randomBytes(16)
             RandomAccessFile(path, "rw").use { raf ->
                 raf.setLength(0)
@@ -127,10 +144,16 @@ class AeadJournal private constructor(
                     val tag = ByteArray(TAG_SIZE)
                     raf.readFully(tag)
                     val regionId = head.copyOfRange(8, 24)
-                    val expectTag = CryptoPrimitives.aesGcmSeal(
-                        headerKey(mk, regionId), headerNonce(mk, regionId), ByteArray(0),
-                        "sc-journal/header/v1".toByteArray() + head,
-                    )
+                    val hk = headerKey(mk, regionId)
+                    val hn = headerNonce(mk, regionId)
+                    val aad = "sc-journal/header/v1".toByteArray() + head
+                    val expectTag = try {
+                        CryptoPrimitives.aesGcmSeal(hk, hn, ByteArray(0), aad)
+                    } finally {
+                        CryptoPrimitives.zeroize(hk)
+                        CryptoPrimitives.zeroize(hn)
+                        CryptoPrimitives.zeroize(aad)
+                    }
                     if (!CryptoPrimitives.constantTimeEquals(tag, expectTag)) throw JournalOpenException()
                     if (!MAGIC.toByteArray().contentEquals(head.copyOfRange(0, 4))) throw JournalOpenException()
                     if (Be.readU16(head, 4) != VERSION) throw JournalOpenException()
@@ -185,34 +208,51 @@ class AeadJournal private constructor(
         val seq = nextSeq
         val paddedPlaintext = ByteArray(MAX_MESSAGE_BYTES)
         payload.copyInto(paddedPlaintext, 0)
-        val sealed = CryptoPrimitives.aesGcmSeal(
-            recordKey(masterKey, regionId, seq, type),
-            recordNonce(masterKey, regionId, seq),
-            paddedPlaintext,
-            recordAad(regionId, seq, type, payload.size),
-        )
-        val block = ByteArray(BLOCK_SIZE)
-        Be.u64(seq).copyInto(block, 0)
-        block[8] = type.id.toByte()
-        Be.u16(payload.size).copyInto(block, 9)
-        // bytes 11..15 reserved (zero)
-        recordNonce(masterKey, regionId, seq).copyInto(block, 16)
-        sealed.copyInto(block, 28)
-        RandomAccessFile(file, "rw").use { raf ->
-            raf.seek(HEADER_SIZE + seq * BLOCK_SIZE)
-            raf.write(block)
-            raf.fd.sync()
+        val key = recordKey(masterKey, regionId, seq, type)
+        val nonce = recordNonce(masterKey, regionId, seq)
+        val aad = recordAad(regionId, seq, type, payload.size)
+        try {
+            val sealed = CryptoPrimitives.aesGcmSeal(key, nonce, paddedPlaintext, aad)
+            val block = ByteArray(BLOCK_SIZE)
+            Be.u64(seq).copyInto(block, 0)
+            block[8] = type.id.toByte()
+            Be.u16(payload.size).copyInto(block, 9)
+            // bytes 11..15 reserved (zero)
+            nonce.copyInto(block, 16)
+            sealed.copyInto(block, 28)
+            try {
+                RandomAccessFile(file, "rw").use { raf ->
+                    raf.seek(HEADER_SIZE + seq * BLOCK_SIZE)
+                    raf.write(block)
+                    raf.fd.sync()
+                }
+            } finally {
+                CryptoPrimitives.zeroize(sealed)
+                CryptoPrimitives.zeroize(block)
+            }
+            nextSeq = seq + 1
+            return seq
+        } finally {
+            CryptoPrimitives.zeroize(paddedPlaintext)
+            CryptoPrimitives.zeroize(key)
+            CryptoPrimitives.zeroize(nonce)
+            CryptoPrimitives.zeroize(aad)
         }
-        nextSeq = seq + 1
-        return seq
     }
 
     /** Append a SNAPSHOT record chained to all previous snapshots (design Section 6). */
     fun snapshot(payload: ByteArray): Long {
         val digest = CryptoPrimitives.sha256(prevSnapshotDigest + payload)
-        val seq = append(RecordType.SNAPSHOT, digest + payload)
-        prevSnapshotDigest = digest
-        return seq
+        val snapshotPayload = digest + payload
+        return try {
+            val seq = append(RecordType.SNAPSHOT, snapshotPayload)
+            CryptoPrimitives.zeroize(prevSnapshotDigest)
+            prevSnapshotDigest = digest.copyOf()
+            seq
+        } finally {
+            CryptoPrimitives.zeroize(digest)
+            CryptoPrimitives.zeroize(snapshotPayload)
+        }
     }
 
     // ---- read path -------------------------------------------------------
@@ -238,32 +278,53 @@ class AeadJournal private constructor(
             val type = RecordType.fromId(block[8].toInt() and 0xFF)
             val len = Be.readU16(block, 9)
             if (type == null || len > MAX_MESSAGE_BYTES) {
+                CryptoPrimitives.zeroize(block)
                 return ScanStatus(records, pos, "FORMAT")
             }
             val sealed = block.copyOfRange(28, BLOCK_SIZE)
+            val nonce = block.copyOfRange(16, 28)
+            val key = recordKey(masterKey, regionId, seq, type)
+            val aad = recordAad(regionId, seq, type, len)
             val decrypted = try {
-                CryptoPrimitives.aesGcmOpen(
-                    recordKey(masterKey, regionId, seq, type),
-                    block.copyOfRange(16, 28),
-                    sealed,
-                    recordAad(regionId, seq, type, len),
-                )
+                CryptoPrimitives.aesGcmOpen(key, nonce, sealed, aad)
             } catch (e: AEADBadTagException) {
+                CryptoPrimitives.zeroize(block)
                 return ScanStatus(records, pos, "MAC")
+            } finally {
+                CryptoPrimitives.zeroize(key)
+                CryptoPrimitives.zeroize(nonce)
+                CryptoPrimitives.zeroize(sealed)
+                CryptoPrimitives.zeroize(aad)
             }
-            val payload = decrypted.copyOfRange(0, len)
-            if (seq != pos) {
-                return ScanStatus(records, pos, "SEQ_MISMATCH")
-            }
-            if (type == RecordType.SNAPSHOT && payload.size >= 32) {
-                val expect = CryptoPrimitives.sha256(chainDigest + payload.copyOfRange(32, payload.size))
-                if (!CryptoPrimitives.constantTimeEquals(expect, payload.copyOfRange(0, 32))) {
-                    return ScanStatus(records, pos, "CHAIN")
+            try {
+                val payload = decrypted.copyOfRange(0, len)
+                if (seq != pos) {
+                    CryptoPrimitives.zeroize(payload)
+                    CryptoPrimitives.zeroize(block)
+                    return ScanStatus(records, pos, "SEQ_MISMATCH")
                 }
-                chainDigest = payload.copyOfRange(0, 32)
+                if (type == RecordType.SNAPSHOT && payload.size >= 32) {
+                    val chainPayload = payload.copyOfRange(32, payload.size)
+                    val expectedDigest = CryptoPrimitives.sha256(chainDigest + chainPayload)
+                    val storedDigest = payload.copyOfRange(0, 32)
+                    val valid = CryptoPrimitives.constantTimeEquals(expectedDigest, storedDigest)
+                    CryptoPrimitives.zeroize(chainPayload)
+                    CryptoPrimitives.zeroize(expectedDigest)
+                    CryptoPrimitives.zeroize(storedDigest)
+                    if (!valid) {
+                        CryptoPrimitives.zeroize(payload)
+                        CryptoPrimitives.zeroize(block)
+                        return ScanStatus(records, pos, "CHAIN")
+                    }
+                    CryptoPrimitives.zeroize(chainDigest)
+                    chainDigest = payload.copyOfRange(0, 32)
+                }
+                records.add(JournalRecord(seq, type, payload))
+                pos++
+            } finally {
+                CryptoPrimitives.zeroize(decrypted)
+                CryptoPrimitives.zeroize(block)
             }
-            records.add(JournalRecord(seq, type, payload))
-            pos++
         }
         return ScanStatus(records, null, "EOF")
     }
@@ -305,13 +366,20 @@ class AeadJournal private constructor(
         check(!closed)
         val oldFp = masterKeyFingerprint()
         var fresh = CryptoPrimitives.randomBytes(32)
-        while (CryptoPrimitives.constantTimeEquals(CryptoPrimitives.sha256(fresh), oldFp)) {
+        while (true) {
+            val freshFp = CryptoPrimitives.sha256(fresh)
+            val same = CryptoPrimitives.constantTimeEquals(freshFp, oldFp)
+            CryptoPrimitives.zeroize(freshFp)
+            if (!same) break
+            CryptoPrimitives.zeroize(fresh)
             fresh = CryptoPrimitives.randomBytes(32)
         }
         CryptoPrimitives.zeroize(masterKey)
         masterKey = fresh
         nextSeq = 0
+        CryptoPrimitives.zeroize(prevSnapshotDigest)
         prevSnapshotDigest = CryptoPrimitives.sha256(regionId)
+        CryptoPrimitives.zeroize(oldFp)
         writeHeader(file, masterKey, regionId)
     }
 
@@ -325,26 +393,31 @@ class AeadJournal private constructor(
     fun cryptoShred() {
         check(!closed)
         CryptoPrimitives.zeroize(masterKey)
+        closed = true
         RandomAccessFile(file, "rw").use { raf ->
             val len = maxOf(raf.length(), 128 * 1024L)
             raf.setLength(len)
             raf.seek(0)
             var written = 0L
             val chunk = ByteArray(64 * 1024)
-            while (written < len) {
-                CryptoPrimitives.randomBytes(chunk.size).copyInto(chunk)
-                val toWrite = minOf(chunk.size.toLong(), len - written).toInt()
-                raf.write(chunk, 0, toWrite)
-                written += toWrite
+            try {
+                while (written < len) {
+                    CryptoPrimitives.fillRandomBytes(chunk)
+                    val toWrite = minOf(chunk.size.toLong(), len - written).toInt()
+                    raf.write(chunk, 0, toWrite)
+                    written += toWrite
+                }
+                raf.fd.sync()
+            } finally {
+                CryptoPrimitives.zeroize(chunk)
             }
-            raf.fd.sync()
         }
-        closed = true
     }
 
     override fun close() {
         if (!closed) {
             CryptoPrimitives.zeroize(masterKey)
+            CryptoPrimitives.zeroize(prevSnapshotDigest)
             closed = true
         }
     }
