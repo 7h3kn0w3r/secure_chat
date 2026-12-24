@@ -226,26 +226,19 @@ class DualVaultEngine(
                     CryptoPrimitives.zeroize(criticalChars)
                 }
                 if (criticalBundle != null) {
-                    var layerAWiped = false
                     try {
                         synchronized(lock) {
                             closeActiveLocked()
                             // Complete all Layer A overwrite targets before reporting a wipe.
                             shredSlotOnlyLocked(0)
-                            layerAWiped = true
                             // Open Layer B only after Layer A wipe has completed.
                             openJournalFromBundleLocked(1, criticalBundle)
                             policyStore.putInt(KEY_FAILED_ATTEMPTS, 0)
                         }
                         return UnlockOutcome.Unlocked(1)
                     } catch (_: Exception) {
-                        return UnlockOutcome.Failed(
-                            if (layerAWiped) {
-                                "Layer A wipe completed, but Layer B could not be opened. Try Password B or C again."
-                            } else {
-                                "Critical wipe was incomplete. Do not assume Layer A has been erased."
-                            }
-                        )
+                        // Do not distinguish a failed critical wipe from a wrong password.
+                        return UnlockOutcome.Failed("Invalid passphrase")
                     } finally {
                         CryptoPrimitives.zeroize(criticalBundle)
                     }
@@ -524,11 +517,15 @@ class DualVaultEngine(
 
         synchronized(lock) {
             val attempts = policyStore.getInt(KEY_FAILED_ATTEMPTS, 0) + 1
+            policyStore.putInt(KEY_FAILED_ATTEMPTS, attempts)
             if (attempts >= policy.wipeWrongThreshold) {
-                shredSlotOnlyLocked(0)
-                policyStore.putInt(KEY_FAILED_ATTEMPTS, 0)
-            } else {
-                policyStore.putInt(KEY_FAILED_ATTEMPTS, attempts)
+                try {
+                    shredSlotOnlyLocked(0)
+                    policyStore.putInt(KEY_FAILED_ATTEMPTS, 0)
+                } catch (_: Exception) {
+                    // Keep failed-attempt counter >= threshold so the next failed
+                    // attempt retries the policy wipe, and return the same generic failure.
+                }
             }
         }
     }

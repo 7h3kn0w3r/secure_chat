@@ -94,6 +94,11 @@ object CryptoPrimitives {
         if (arr != null) arr.fill(0)
     }
 
+    /** Best-effort wipe for mutable char buffers owned by this application. */
+    fun zeroize(arr: CharArray?) {
+        if (arr != null) arr.fill('\u0000')
+    }
+
     private fun aesKey(key: ByteArray): SecretKey {
         require(key.size == 32) { "AES-256 key must be 32 bytes" }
         return SecretKeySpec(key, "AES")

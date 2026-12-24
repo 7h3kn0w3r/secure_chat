@@ -56,7 +56,12 @@ class SignalProtocolAdapter(identitySeed: ByteArray) {
     fun registerPeerPublicKey(fingerprint: String, pubKeyBytes: ByteArray) {
         checkNotDestroyed()
         require(pubKeyBytes.size == X25519.POINT_SIZE) { "X25519 public key must be 32 bytes" }
-        peerPublicKeys[fingerprint] = pubKeyBytes.copyOf()
+        val actualFingerprint = CryptoPrimitives.sha256(pubKeyBytes)
+            .joinToString("") { "%02x".format(it) }
+        require(actualFingerprint == fingerprint) {
+            "Peer public key SHA-256 does not match requested fingerprint"
+        }
+        peerPublicKeys[actualFingerprint] = pubKeyBytes.copyOf()
     }
 
     @Synchronized
