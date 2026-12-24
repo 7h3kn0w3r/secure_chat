@@ -1,8 +1,9 @@
 ﻿# start-direct-relay.ps1 - Launch the Secure Chat Direct LAN/Wi-Fi Relay Server (No Tor required)
+# Note: On the same Wi-Fi network, ADB is NOT required. Use -EnableUsbReverse only for USB port forwarding.
 param(
     [string]$ListenAddr = "0.0.0.0:8080",
+    [switch]$EnableUsbReverse,
     [string]$AdbPath = "",
-    [switch]$SkipAdb,
     [switch]$NoStartServer
 )
 
@@ -82,10 +83,10 @@ Write-Host " Listen address            : $ListenAddr"
 Write-Host " (If Windows Firewall prompts, click 'Allow access' for Private network)"
 Write-Host "================================================================"
 
-if (-not $SkipAdb) {
+if ($EnableUsbReverse) {
     $adbExe = Resolve-AdbExecutable -RequestedPath $AdbPath
     if (-not $adbExe) {
-        Write-Host "[!] ADB not found (optional for Wi-Fi LAN). For USB testing, install Android platform-tools or pass -AdbPath."
+        Write-Host "[!] ADB not found (required only for -EnableUsbReverse). For USB testing, install Android platform-tools or pass -AdbPath."
     } else {
         $res = Invoke-AdbCommand -Executable $adbExe -Arguments @("devices")
         if ($res.ExitCode -ne 0) {
@@ -108,6 +109,8 @@ if (-not $SkipAdb) {
             }
         }
     }
+} else {
+    Write-Host "[*] ADB skipped (not required when phones are on the same Wi-Fi LAN). Pass -EnableUsbReverse for USB port forwarding."
 }
 
 if ($NoStartServer) {

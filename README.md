@@ -71,8 +71,13 @@ flutter build apk --release
 
 | Document | Contents |
 |---|---|
-| [docs/PROJECT-DOCUMENTATION.md](docs/PROJECT-DOCUMENTATION.md) | Full technical reference: architecture, vault layout/offsets, cryptography, crypto-shredding, messaging, Go relay, code walkthrough, and limitations |
-| [docs/PRESENTATION_GUIDE.md](docs/PRESENTATION_GUIDE.md) | Slide-by-slide outline, talking points, demo workflow, and glossary for presentations |
+| [docs/TECHNICAL_DOCUMENTATION.md](docs/TECHNICAL_DOCUMENTATION.md) | Documentation index, project overview, tech stack, and source file walkthrough |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System architecture, Flutter–Kotlin isolation, and Mermaid diagrams |
+| [docs/VAULT_AND_CRYPTO_SHREDDING.md](docs/VAULT_AND_CRYPTO_SHREDDING.md) | Two-layer, three-password vault layout, offsets, and crypto-shredding limitations |
+| [docs/SECURITY_AND_CRYPTOGRAPHY.md](docs/SECURITY_AND_CRYPTOGRAPHY.md) | Argon2id, X25519, HKDF-SHA256, AES-256-GCM, peer-key verification, and known concerns |
+| [docs/BACKEND_AND_RELAY.md](docs/BACKEND_AND_RELAY.md) | Go relay API, same-Wi-Fi workflow, and PowerShell startup script |
+| [docs/TESTING_AND_BUILD.md](docs/TESTING_AND_BUILD.md) | Build commands, automated test results, and manual Android checklist |
+| [docs/PRESENTATION_GUIDE.md](docs/PRESENTATION_GUIDE.md) | Slide-by-slide outline, talking points, demo workflow, and glossary |
 
 ## Security Limitations & Disclaimer
 
