@@ -242,7 +242,12 @@ class AeadJournal private constructor(
 
     /** Append a SNAPSHOT record chained to all previous snapshots (design Section 6). */
     fun snapshot(payload: ByteArray): Long {
-        val digest = CryptoPrimitives.sha256(prevSnapshotDigest + payload)
+        val hashInput = prevSnapshotDigest + payload
+        val digest = try {
+            CryptoPrimitives.sha256(hashInput)
+        } finally {
+            CryptoPrimitives.zeroize(hashInput)
+        }
         val snapshotPayload = digest + payload
         return try {
             val seq = append(RecordType.SNAPSHOT, snapshotPayload)
@@ -305,7 +310,12 @@ class AeadJournal private constructor(
                 }
                 if (type == RecordType.SNAPSHOT && payload.size >= 32) {
                     val chainPayload = payload.copyOfRange(32, payload.size)
-                    val expectedDigest = CryptoPrimitives.sha256(chainDigest + chainPayload)
+                    val chainInput = chainDigest + chainPayload
+                    val expectedDigest = try {
+                        CryptoPrimitives.sha256(chainInput)
+                    } finally {
+                        CryptoPrimitives.zeroize(chainInput)
+                    }
                     val storedDigest = payload.copyOfRange(0, 32)
                     val valid = CryptoPrimitives.constantTimeEquals(expectedDigest, storedDigest)
                     CryptoPrimitives.zeroize(chainPayload)
@@ -339,19 +349,27 @@ class AeadJournal private constructor(
      */
     fun verifyChain() {
         val st = readAllWithStatus()
-        if (st.stopReason != "EOF") {
-            throw ChainVerificationException(
-                "journal integrity broken at block ${st.stoppedAtPosition} (${st.stopReason})",
-            )
+        try {
+            if (st.stopReason != "EOF") {
+                throw ChainVerificationException(
+                    "journal integrity broken at block ${st.stoppedAtPosition} (${st.stopReason})",
+                )
+            }
+        } finally {
+            st.records.forEach { CryptoPrimitives.zeroize(it.payload) }
         }
     }
 
     private fun rescanAfterOpen() {
         val st = readAllWithStatus()
-        nextSeq = st.records.size.toLong()
-        st.records.lastOrNull { it.type == RecordType.SNAPSHOT }?.let {
-            CryptoPrimitives.zeroize(prevSnapshotDigest)
-            prevSnapshotDigest = it.payload.copyOfRange(0, 32)
+        try {
+            nextSeq = st.records.size.toLong()
+            st.records.lastOrNull { it.type == RecordType.SNAPSHOT }?.let {
+                CryptoPrimitives.zeroize(prevSnapshotDigest)
+                prevSnapshotDigest = it.payload.copyOfRange(0, 32)
+            }
+        } finally {
+            st.records.forEach { CryptoPrimitives.zeroize(it.payload) }
         }
     }
 
