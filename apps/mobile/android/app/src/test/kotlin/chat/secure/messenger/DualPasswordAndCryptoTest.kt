@@ -6,6 +6,7 @@ import chat.secure.storage.journal.JournalOpenException
 import chat.secure.storage.journal.RecordType
 import chat.secure.storage.journal.VaultHeader
 import java.io.RandomAccessFile
+import java.util.Base64
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -438,5 +439,82 @@ class DualPasswordAndCryptoTest {
         assertTrue(engine.unlockVault("x3") is DualVaultEngine.UnlockOutcome.Failed)
         assertEquals(0, store.getInt("failed_unlock_attempts", -1))
         assertTrue(engine.unlockVault("real-cnt") is DualVaultEngine.UnlockOutcome.Failed)
+    }
+
+    @Test
+    fun `encryptMessage refuses unknown recipient instead of falling back to own key`() {
+        val alice = SignalProtocolAdapter(CryptoPrimitives.randomBytes(32))
+        val bob = SignalProtocolAdapter(CryptoPrimitives.randomBytes(32))
+
+        var failed = false
+        try {
+            alice.encryptMessage(bob.getPublicIdentityFingerprint(), "secret".toByteArray(Charsets.UTF_8))
+        } catch (_: IllegalStateException) {
+            failed = true
+        }
+        assertTrue("encryptMessage must fail when peer public key is missing", failed)
+    }
+
+    @Test
+    fun `ensureVerifiedPeerKey returns clear errors on fetch failure and fingerprint mismatch`() {
+        val alice = SignalProtocolAdapter(CryptoPrimitives.randomBytes(32))
+        val bob = SignalProtocolAdapter(CryptoPrimitives.randomBytes(32))
+        val mallory = SignalProtocolAdapter(CryptoPrimitives.randomBytes(32))
+        val ownFp = alice.getPublicIdentityFingerprint()
+        val bobFp = bob.getPublicIdentityFingerprint()
+
+        val parseKey: (String) -> String? = { body ->
+            Regex(""""identity_key"\s*:\s*"([^"]*)"""").find(body)?.groupValues?.get(1)
+        }
+
+        // 1. Fetch exception -> PeerKeyFetchFailed
+        val errFetchEx = MessengerBridgeImpl.ensureVerifiedPeerKey(
+            adapter = alice,
+            targetFp = bobFp,
+            ownFp = ownFp,
+            fetchPrekey = { throw RuntimeException("network down") },
+            parseIdentityKey = parseKey,
+            decodeBase64 = { Base64.getDecoder().decode(it) }
+        )
+        assertEquals("PeerKeyFetchFailed", errFetchEx)
+        assertFalse(alice.hasPeerPublicKey(bobFp))
+
+        // 2. Non-2xx response -> PeerKeyFetchFailed
+        val errHttp = MessengerBridgeImpl.ensureVerifiedPeerKey(
+            adapter = alice,
+            targetFp = bobFp,
+            ownFp = ownFp,
+            fetchPrekey = { DirectTransport.HttpResponse(404, "") },
+            parseIdentityKey = parseKey,
+            decodeBase64 = { Base64.getDecoder().decode(it) }
+        )
+        assertEquals("PeerKeyFetchFailed", errHttp)
+        assertFalse(alice.hasPeerPublicKey(bobFp))
+
+        // 3. Mismatched SHA-256 -> PeerKeyFingerprintMismatch
+        val malloryB64 = Base64.getEncoder().encodeToString(mallory.getPublicKeyBytes())
+        val errMismatch = MessengerBridgeImpl.ensureVerifiedPeerKey(
+            adapter = alice,
+            targetFp = bobFp,
+            ownFp = ownFp,
+            fetchPrekey = { DirectTransport.HttpResponse(200, """{"identity_key":"$malloryB64"}""") },
+            parseIdentityKey = parseKey,
+            decodeBase64 = { Base64.getDecoder().decode(it) }
+        )
+        assertEquals("PeerKeyFingerprintMismatch", errMismatch)
+        assertFalse(alice.hasPeerPublicKey(bobFp))
+
+        // 4. Matching key -> succeeds and registers Bob's key
+        val bobB64 = Base64.getEncoder().encodeToString(bob.getPublicKeyBytes())
+        val errOk = MessengerBridgeImpl.ensureVerifiedPeerKey(
+            adapter = alice,
+            targetFp = bobFp,
+            ownFp = ownFp,
+            fetchPrekey = { DirectTransport.HttpResponse(200, """{"identity_key":"$bobB64"}""") },
+            parseIdentityKey = parseKey,
+            decodeBase64 = { Base64.getDecoder().decode(it) }
+        )
+        assertNull(errOk)
+        assertTrue(alice.hasPeerPublicKey(bobFp))
     }
 }

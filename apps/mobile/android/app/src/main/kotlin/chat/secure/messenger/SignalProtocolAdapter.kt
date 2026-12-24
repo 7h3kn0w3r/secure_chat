@@ -87,12 +87,13 @@ class SignalProtocolAdapter(identitySeed: ByteArray) {
 
     /**
      * Encrypt with a fresh ephemeral X25519 key, HKDF-SHA256, and AES-256-GCM.
-     * A missing peer key retains the existing local/self fallback behavior.
+     * Refuses to encrypt unless a verified public key is registered for the recipient.
      */
     @Synchronized
     fun encryptMessage(recipientFingerprint: String, plaintext: ByteArray): EncryptedEnvelope {
         checkNotDestroyed()
-        val targetPubBytes = peerPublicKeys[recipientFingerprint] ?: publicKeyBytes
+        val targetPubBytes = peerPublicKeys[recipientFingerprint]
+            ?: throw IllegalStateException("Verified peer public key unavailable")
         val ephemeralPrivate = ByteArray(X25519.SCALAR_SIZE)
         val ephemeralPublic = ByteArray(X25519.POINT_SIZE)
         val sharedSecret = ByteArray(X25519.POINT_SIZE)
