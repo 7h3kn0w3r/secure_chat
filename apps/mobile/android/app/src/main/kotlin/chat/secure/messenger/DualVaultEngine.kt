@@ -436,11 +436,16 @@ class DualVaultEngine(
     private fun openJournalFromBundleLocked(slot: Int, bundle: ByteArray) {
         val jmk = bundle.copyOfRange(0, KEY_BYTES)
         val seed = bundle.copyOfRange(KEY_BYTES, BUNDLE_PLAIN_SIZE)
+        var openedJournal: AeadJournal? = null
         try {
-            val j = AeadJournal.openExisting(journalFile(slot), jmk)
-            activeJournal = j
+            openedJournal = AeadJournal.openExisting(journalFile(slot), jmk)
+            val adapter = SignalProtocolAdapter(seed)
+            activeJournal = openedJournal
             activeLayer = slot
-            signalAdapter = SignalProtocolAdapter(seed)
+            signalAdapter = adapter
+        } catch (t: Throwable) {
+            openedJournal?.let { runCatching { it.close() } }
+            throw t
         } finally {
             CryptoPrimitives.zeroize(jmk)
             CryptoPrimitives.zeroize(seed)
@@ -576,6 +581,7 @@ class DualVaultEngine(
             }
         }
 
+        val bundle = ByteArray(BUNDLE_PLAIN_SIZE)
         val slotMk = VaultHeader.provisionSlot(
             vaultFile,
             slot,
@@ -583,13 +589,16 @@ class DualVaultEngine(
             argonMemoryKib,
             argonIterations
         )
-        val created = AeadJournal.createNew(jf)
-        val seed = CryptoPrimitives.randomBytes(SEED_BYTES)
-        val bundle = ByteArray(BUNDLE_PLAIN_SIZE)
-        created.masterKey.copyInto(bundle, 0)
-        seed.copyInto(bundle, KEY_BYTES)
+        var created: AeadJournal.CreateResult? = null
+        var seed: ByteArray? = null
         try {
-            sealAndWriteBundle(slot, slotMk, created.masterKey, seed)
+            val createdResult = AeadJournal.createNew(jf)
+            created = createdResult
+            val seedBytes = CryptoPrimitives.randomBytes(SEED_BYTES)
+            seed = seedBytes
+            createdResult.masterKey.copyInto(bundle, 0)
+            seedBytes.copyInto(bundle, KEY_BYTES)
+            sealAndWriteBundle(slot, slotMk, createdResult.masterKey, seedBytes)
             if (seedMessages.isNotEmpty()) {
                 val baseTs = System.currentTimeMillis() - (seedMessages.size * 60_000L)
                 seedMessages.forEachIndexed { idx, line ->
@@ -601,21 +610,34 @@ class DualVaultEngine(
                             ts = baseTs + idx * 60_000L,
                             out = idx % 2 == 1
                         )
-                        created.journal.append(RecordType.DATA, recJson.toByteArray(Charsets.UTF_8))
+                        val recordBytes = recJson.toByteArray(Charsets.UTF_8)
+                        try {
+                            createdResult.journal.append(RecordType.DATA, recordBytes)
+                        } finally {
+                            CryptoPrimitives.zeroize(recordBytes)
+                        }
                     }
                 }
             }
             if (keepOpen) {
-                activeJournal = created.journal
+                val adapter = SignalProtocolAdapter(seedBytes)
+                activeJournal = createdResult.journal
                 activeLayer = slot
-                signalAdapter = SignalProtocolAdapter(seed)
+                signalAdapter = adapter
             } else {
-                created.journal.close()
+                createdResult.journal.close()
             }
             return bundle
+        } catch (t: Throwable) {
+            CryptoPrimitives.zeroize(bundle)
+            created?.journal?.let { journal ->
+                runCatching { journal.cryptoShred() }
+                runCatching { fillWithCsprng(jf, maxOf(jf.length(), DUMMY_JOURNAL_SIZE)) }
+            }
+            throw t
         } finally {
             CryptoPrimitives.zeroize(slotMk)
-            CryptoPrimitives.zeroize(created.masterKey)
+            CryptoPrimitives.zeroize(created?.masterKey)
             CryptoPrimitives.zeroize(seed)
         }
     }
@@ -631,17 +653,25 @@ class DualVaultEngine(
         identitySeed.copyInto(plain, KEY_BYTES)
         val nonce = CryptoPrimitives.randomBytes(12)
         val aad = "slot${slot}-bundle/v1".toByteArray(Charsets.UTF_8)
-        val sealed = CryptoPrimitives.aesGcmSeal(slotMk, nonce, plain, aad)
-        CryptoPrimitives.zeroize(plain)
+        val sealed = try {
+            CryptoPrimitives.aesGcmSeal(slotMk, nonce, plain, aad)
+        } finally {
+            CryptoPrimitives.zeroize(plain)
+            CryptoPrimitives.zeroize(aad)
+        }
 
         val blob = ByteArray(BUNDLE_BLOB_SIZE)
         nonce.copyInto(blob, 0)
         sealed.copyInto(blob, 12)
-
-        RandomAccessFile(vaultFile, "rw").use { raf ->
-            raf.seek(WRAP_BASE_OFFSET + slot * WRAP_STRIDE)
-            raf.write(blob)
-            raf.fd.sync()
+        try {
+            RandomAccessFile(vaultFile, "rw").use { raf ->
+                raf.seek(WRAP_BASE_OFFSET + slot * WRAP_STRIDE)
+                raf.write(blob)
+                raf.fd.sync()
+            }
+        } finally {
+            CryptoPrimitives.zeroize(sealed)
+            CryptoPrimitives.zeroize(blob)
         }
     }
 
